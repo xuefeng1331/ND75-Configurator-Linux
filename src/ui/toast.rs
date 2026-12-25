@@ -90,6 +90,11 @@ impl Toasts {
         }
     }
 
+    /// Another page opened: messages about the last one go. Problems stay their three seconds, so none is missed.
+    pub fn page_changed(&mut self) {
+        self.list.retain(|t| matches!(t.kind, Kind::Warning | Kind::Error));
+    }
+
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
     }

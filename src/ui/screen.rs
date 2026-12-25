@@ -274,12 +274,12 @@ pub fn panel(app: &App) -> Element<'_, Message> {
     let idle = app.screen_loading.is_none() && app.sending.is_none();
     let about: Element<Message> = match &app.screen {
         Some(p) => column![
-            text(&p.name).size(15).font(MEDIUM),
+            text(&p.name).size(15).font(MEDIUM).wrapping(text::Wrapping::None),
             text(format!("{}, {} × {} px", if p.frames.len() > 1 { format!("{} frames", p.frames.len()) } else { "Still picture".into() }, p.size.0, p.size.1)).size(13).color(MUTED),
         ]
         .spacing(3)
         .into(),
-        None => prose(app.screen_loading.unwrap_or("The keyboard can't send back the picture it shows now, so the preview starts empty.")).into(),
+        None => app.screen_loading.map_or_else(|| space().into(), |s| prose(s).into()),
     };
     let small = |name: &'static str, on: Option<Message>| button(text(name).size(13.5)).style(plain).padding([7, 14]).on_press_maybe(on);
     let pick = row![
@@ -300,14 +300,13 @@ pub fn panel(app: &App) -> Element<'_, Message> {
     };
     let body = column![
         label("Picture"),
-        about,
         pick,
         space().height(6),
         container(send).height(36).align_y(Alignment::Center),
-        prose("Sending replaces the picture on the keyboard. Original picture brings back the one it came with."),
-        space().height(14),
+        // Its place is kept, so nothing below moves when a picture opens.
+        container(about).height(44).clip(true),
+        space().height(6),
         label("Clock"),
-        prose("Sets the keyboard's clock to this computer's time."),
         small("Sync clock", (app.sending.is_none() && app.connected()).then_some(Message::SyncClock)),
     ];
     scroll(body.spacing(10)).height(Fill).into()

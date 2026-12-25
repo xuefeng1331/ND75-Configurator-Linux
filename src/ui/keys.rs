@@ -56,7 +56,7 @@ pub fn panel(app: &App) -> Element<'_, Message> {
     let reset = button(text("Reset keyboard…").size(13.5)).style(plain).padding([7, 14]).on_press(Message::AskReset);
 
     if keys.is_empty() {
-        return column![prose("Click a key to change what it does."), space().height(Fill), reset].spacing(14).into();
+        return column![space().height(Fill), reset].into();
     }
     let title = match keys.as_slice() {
         [k] => format!("{} key", name(k)),

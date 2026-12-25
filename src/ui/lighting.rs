@@ -124,9 +124,6 @@ pub fn panel(app: &App) -> Element<'_, Message> {
             );
         }
     }
-    if l.effect == OFF {
-        body = body.push(prose("The lights are off. Pick an effect to turn them on."));
-    }
     scroll(body.spacing(14)).height(Fill).into()
 }
 

@@ -287,9 +287,7 @@ pub fn panel(app: &App) -> Element<'_, Message> {
             .into()
     }));
     // Always five rows tall. The bar beside it is grey until there is something to scroll.
-    let list: Element<Message> = if app.state.macros.is_empty() {
-        container(prose("Macros you add are listed here.")).padding([6, 10]).into()
-    } else if app.state.macros.len() <= SHOWN {
+    let list: Element<Message> = if app.state.macros.len() <= SHOWN {
         row![container(rows).width(Fill), idle_lane()].spacing(4).into()
     } else {
         scroll(rows).id(LIST).height(Fill).into()
@@ -315,7 +313,6 @@ pub fn panel(app: &App) -> Element<'_, Message> {
             body = body.push(prose("Connect the keyboard to delete a macro: keys point at macros by their place in this list."));
         }
     }
-    body = body.push(space().height(4)).push(prose("To use a macro, pick it for a key on the Keys page, under Macros."));
     scroll(body).height(Fill).into()
 }
 

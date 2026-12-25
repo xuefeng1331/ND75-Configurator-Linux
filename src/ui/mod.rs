@@ -157,8 +157,6 @@ struct App {
     selected: Vec<usize>,
     state: State,
     toasts: Toasts,
-    /// Pages whose hint has been shown.
-    hinted: Vec<Page>,
     /// The time the window is drawn for.
     now: Instant,
     thumbs: [Animation<f32>; 4],
@@ -287,7 +285,6 @@ impl App {
             state,
             config,
             toasts,
-            hinted: vec![],
             now,
             thumbs: std::array::from_fn(|_| Animation::new(0.0).duration(Duration::from_millis(160)).easing(Easing::EaseOutCubic)),
             looked: false,
@@ -573,16 +570,7 @@ impl App {
                 }
                 self.page = p;
                 self.adder = None;
-                let hint = match p {
-                    Page::Keys => None,
-                    Page::Lighting => Some("Lighting changes show on the keyboard right away."),
-                    Page::Macros => Some("Macros go to the keyboard when you press Save to keyboard."),
-                    Page::Screen => Some("The picture goes to the keyboard when you press Send to keyboard."),
-                };
-                if let Some(hint) = hint.filter(|_| !self.hinted.contains(&p)) {
-                    self.hinted.push(p);
-                    self.toasts.push(Kind::Info, hint);
-                }
+                self.toasts.page_changed();
             }
             Message::Layer(id) => self.layer = id,
             Message::KeyClicked { key, add } => {
@@ -1478,14 +1466,14 @@ mod tests {
     }
 
     #[test]
-    fn a_page_hint_shows_once() {
-        let mut app = test_app("hints");
-        let _ = app.update(Message::Page(Page::Lighting));
-        assert_eq!(app.toasts.texts().len(), 1);
-        app.toasts = Toasts::default(); // it has left by now
-        let _ = app.update(Message::Page(Page::Keys));
-        let _ = app.update(Message::Page(Page::Lighting));
-        assert!(app.toasts.is_empty());
+    fn changing_pages_brings_no_messages_and_clears_all_but_problems() {
+        let mut app = test_app("page-messages");
+        app.toasts.push(Kind::Good, "Clock set");
+        app.toasts.push(Kind::Error, "The keyboard was unplugged");
+        for p in [Page::Lighting, Page::Macros, Page::Screen, Page::Keys] {
+            let _ = app.update(Message::Page(p));
+            assert_eq!(app.toasts.texts(), ["The keyboard was unplugged"]);
+        }
     }
 
     #[test]
