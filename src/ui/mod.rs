@@ -363,9 +363,9 @@ impl App {
         self.state.macros = s.macros.clone();
         (self.macro_sel, self.recording, self.draft, self.drag) = (0, false, None, None);
         self.selected.clear();
-        self.remember();
         let next = if self.changes() == 0 { "It matches the keyboard." } else { "Press Save to keyboard to use it." };
         self.notice = Some(format!("{how} \u{201c}{}\u{201d}. {next}", s.name));
+        self.remember();
     }
 
     /// The keys and macros as they stand now, unsaved changes included.
@@ -374,6 +374,8 @@ impl App {
         Some(store::Setup::new(name, main, fn_, self.state.macros.clone()))
     }
 
+    /// Writes the settings file. On failure the status bar says so, replacing any success message
+    /// set just before, so set those first.
     fn remember(&mut self) {
         if let Err(e) = store::save(&self.config, &self.state) {
             self.notice = Some(format!("Couldn't save the app's settings: {e}"));
@@ -510,12 +512,12 @@ impl App {
                 match result {
                     // Read back, so the screen shows what the keyboard really holds now.
                     Ok(()) => {
+                        self.notice = Some("Saved to keyboard".into());
                         if let Some(m) = self.writing_macros.take() {
                             self.state.macros_on_keyboard = m;
                             (self.state.macros_written_once, self.state.macros_unknown) = (true, false);
                             self.remember();
                         }
-                        self.notice = Some("Saved to keyboard".into());
                         self.reading = true;
                         return self.ask(Job::ReadAll);
                     }
@@ -809,8 +811,8 @@ impl App {
                         }
                     };
                     (self.setup_sel, self.naming) = (Some(i), None);
-                    self.remember();
                     self.notice = Some(format!("Saved \u{201c}{name}\u{201d} in this app"));
+                    self.remember();
                 }
             }
             Message::AskDeleteSetup => {
@@ -827,8 +829,8 @@ impl App {
                 self.dialog = None;
                 if let Some(i) = self.setup_sel.take() {
                     let s = self.state.setups.remove(i);
-                    self.remember();
                     self.notice = Some(format!("Deleted \u{201c}{}\u{201d}", s.name));
+                    self.remember();
                 }
             }
             Message::Import => {
@@ -1178,6 +1180,20 @@ mod tests {
         app.keyboard = [Some(Layer::defaults()), Some(Layer::defaults())];
         app.edit = app.keyboard.clone();
         app
+    }
+
+    #[test]
+    fn a_setup_that_could_not_be_stored_is_not_reported_saved() {
+        let mut app = test_app("unwritable");
+        let blocker = std::env::temp_dir().join(format!("nd75-blocker-{}", std::process::id()));
+        std::fs::write(&blocker, "").unwrap();
+        app.config = blocker.join("nd75"); // a folder inside a file can't be created
+        let _ = app.update(Message::NameSetup);
+        let _ = app.update(Message::SetupName("Work".into()));
+        let _ = app.update(Message::SaveSetup);
+        let notice = app.notice.clone().unwrap_or_default();
+        std::fs::remove_file(blocker).unwrap();
+        assert!(notice.starts_with("Couldn't save"), "{notice}");
     }
 
     #[test]
