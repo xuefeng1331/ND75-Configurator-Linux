@@ -1480,10 +1480,12 @@ mod tests {
     #[test]
     fn a_page_hint_shows_once() {
         let mut app = test_app("hints");
-        for p in [Page::Lighting, Page::Keys, Page::Lighting] {
-            let _ = app.update(Message::Page(p));
-        }
+        let _ = app.update(Message::Page(Page::Lighting));
         assert_eq!(app.toasts.texts().len(), 1);
+        app.toasts = Toasts::default(); // it has left by now
+        let _ = app.update(Message::Page(Page::Keys));
+        let _ = app.update(Message::Page(Page::Lighting));
+        assert!(app.toasts.is_empty());
     }
 
     #[test]
