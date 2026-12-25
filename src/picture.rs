@@ -1,59 +1,96 @@
-//! Turning a PNG, JPEG or GIF into the screen's 135×240 frames.
+//! Turning a picture or an animation into the screen's 135×240 frames.
 
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
 use image::codecs::gif::GifDecoder;
+use image::codecs::webp::WebPDecoder;
 use image::imageops::{self, FilterType};
 use image::metadata::Orientation;
-use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, ImageResult, Limits, RgbaImage};
+use image::{AnimationDecoder, DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, ImageResult, Limits, RgbaImage};
 
 use crate::proto::screen::{H, W};
 
-pub const MAX_BYTES: u64 = 5 * 1024 * 1024;
+pub const MAX_BYTES: u64 = 50 * 1024 * 1024;
 pub const MAX_FRAMES: usize = 60;
 
 pub struct Picture {
     pub frames: Vec<RgbaImage>,
     pub delays_ms: Vec<u32>,
+    /// The file's own size, and how many frames it has.
+    pub size: (u32, u32),
+    pub total: usize,
 }
 
-const UNREADABLE: &str = "The app can't read this file. Choose a PNG, JPEG or GIF.";
+impl Picture {
+    pub fn still(img: RgbaImage) -> Picture {
+        Picture { size: img.dimensions(), frames: vec![img], delays_ms: vec![0], total: 1 }
+    }
+}
+
+const UNREADABLE: &str = "The app can't read this file. Choose a PNG, JPEG, GIF, WebP, BMP or TIFF.";
+
+/// The file endings `load` can read.
+pub const ENDINGS: [&str; 9] = ["png", "jpg", "jpeg", "jfif", "gif", "webp", "bmp", "tif", "tiff"];
 
 pub fn load(path: &Path) -> Result<Picture, String> {
     let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
     if size > MAX_BYTES {
-        return Err("The picture is larger than 5 MB. Choose a smaller one.".into());
+        return Err(format!("The picture is larger than {} MB. Choose a smaller one.", MAX_BYTES / 1024 / 1024));
     }
     let reader = ImageReader::open(path).map_err(|e| e.to_string())?.with_guessed_format().map_err(|e| e.to_string())?;
-    if reader.format() != Some(ImageFormat::Gif) {
+    let Some(playing) = frames_of(path, reader.format()).map_err(|_| UNREADABLE.to_string())? else {
         let img = decode_upright(reader).map_err(|_| UNREADABLE.to_string())?;
-        return Ok(Picture { frames: vec![on_black(img.into_rgba8())], delays_ms: vec![0] });
-    }
-    let file = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
-    let decoder = GifDecoder::new(file).map_err(|_| UNREADABLE.to_string())?;
-    let (mut frames, mut delays_ms, mut count) = (vec![], vec![], 0);
-    // Count every frame for the message, but keep only what the screen can take.
-    for frame in decoder.into_frames() {
-        let frame = frame.map_err(|_| UNREADABLE.to_string())?;
-        count += 1;
-        if count <= MAX_FRAMES {
-            let (n, d) = frame.delay().numer_denom_ms();
-            delays_ms.push(n / d.max(1));
-            frames.push(on_black(frame.into_buffer()));
+        return Ok(Picture::still(on_black(img.into_rgba8())));
+    };
+    let (mut frames, mut delays_ms, mut size) = (vec![], vec![], (0, 0));
+    for frame in playing {
+        let (n, d) = frame.delay().numer_denom_ms();
+        // Browsers show 0 and 10 ms delays as 100 ms; so does the app.
+        delays_ms.push(match n / d.max(1) {
+            ..=10 => 100,
+            ms => ms,
+        });
+        if frames.len() < MAX_FRAMES {
+            size = frame.buffer().dimensions();
+            frames.push(kept(frame));
         }
     }
-    if count > MAX_FRAMES {
-        return Err(format!("This GIF has {count} frames; the screen takes at most {MAX_FRAMES}."));
-    }
-    if frames.is_empty() {
+    let total = delays_ms.len();
+    if total == 0 {
         return Err(UNREADABLE.into());
     }
-    if frames.len() == 1 {
-        delays_ms = vec![0];
+    if total > MAX_FRAMES {
+        // Go through it again for frames spread evenly over all of it, each shown for as long as the ones it stands for.
+        let at = |i: usize| i * total / MAX_FRAMES;
+        let wanted: Vec<usize> = (0..MAX_FRAMES).map(at).collect();
+        frames.clear();
+        let again = frames_of(path, reader.format()).map_err(|_| UNREADABLE.to_string())?.into_iter().flatten();
+        frames.extend(again.enumerate().filter(|(i, _)| wanted.contains(i)).map(|(_, f)| kept(f)));
+        delays_ms = (0..frames.len()).map(|i| delays_ms[at(i)..at(i + 1)].iter().sum()).collect();
     }
-    Ok(Picture { frames, delays_ms })
+    Ok(Picture { frames, delays_ms, size, total })
+}
+
+/// The frames of an animation, up to the first broken one; None for a still.
+fn frames_of(path: &Path, format: Option<ImageFormat>) -> ImageResult<Option<impl Iterator<Item = Frame>>> {
+    let file = BufReader::new(File::open(path)?);
+    let frames = match format {
+        Some(ImageFormat::Gif) => GifDecoder::new(file)?.into_frames(),
+        Some(ImageFormat::WebP) => match WebPDecoder::new(file)? {
+            moving if moving.has_animation() => moving.into_frames(),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(frames.map_while(Result::ok)))
+}
+
+/// A frame as the app keeps it: no bigger than the closest zoom can show, or 60 of them would fill the memory.
+fn kept(frame: Frame) -> RgbaImage {
+    let img = on_black(frame.into_buffer());
+    if scale(img.dimensions(), Crop::default()) * MAX_ZOOM < 1.0 { preview(&img, MAX_ZOOM) } else { img }
 }
 
 /// Decodes a still, turned the way its EXIF tag says: phones store portrait photos on their side.
@@ -137,8 +174,6 @@ pub fn delays(p: &Picture) -> Vec<u8> {
         .iter()
         .map(|&ms| match (p.frames.len(), ms) {
             (1, _) => 0,
-            // Browsers show 0 and 10 ms GIF delays as 100 ms; so does the app.
-            (_, ms) if ms <= 10 => 50,
             (_, ms) => (ms / 2).clamp(1, 255) as u8,
         })
         .collect()
@@ -156,7 +191,7 @@ pub fn preview(img: &RgbaImage, detail: f32) -> RgbaImage {
 mod tests {
     use super::*;
     use image::codecs::gif::GifEncoder;
-    use image::{Delay, Frame, Rgba, RgbaImage};
+    use image::{Delay, Rgba};
     use std::path::PathBuf;
 
     fn temp(name: &str) -> PathBuf {
@@ -254,7 +289,7 @@ mod tests {
     fn crop_moves_in_whole_screen_pixels() {
         // Twice as wide as the screen, one colour step per column: column x has red = x.
         let img = RgbaImage::from_fn(270, 240, |x, _| Rgba([(x % 256) as u8, 0, 0, 255]));
-        let p = Picture { frames: vec![img], delays_ms: vec![0] };
+        let p = Picture::still(img);
         assert_eq!(spare((270, 240), Crop::default()), (135.0, 0.0));
         let first = |px: f32| {
             let c = Crop { pan: (px / 135.0 * 2.0 - 1.0, 0.0), ..Default::default() };
@@ -267,7 +302,7 @@ mod tests {
     fn a_zoomed_crop_sends_the_middle() {
         // Blue all round, red in the middle half.
         let img = RgbaImage::from_fn(270, 480, |x, y| if (68..202).contains(&x) && (120..360).contains(&y) { Rgba([255, 0, 0, 255]) } else { Rgba([0, 0, 255, 255]) });
-        let p = Picture { frames: vec![img], delays_ms: vec![0] };
+        let p = Picture::still(img);
         let whole = render(&p, Crop::default()).0;
         assert_eq!(pixel(&whole[0], 5, 5), [0, 0, 255, 255]);
         let close = render(&p, Crop { zoom: 2.2, pan: (0.0, 0.0) }).0;
@@ -293,18 +328,99 @@ mod tests {
         assert_eq!(delays, [50, 20, 255]);
     }
 
+    /// The screen takes 60 frames: a longer GIF keeps its whole story and its length, with fewer steps.
     #[test]
-    fn too_many_frames_refused() {
+    fn a_long_gif_is_thinned_out_evenly() {
         let path = temp("long.gif");
-        write_gif(&path, &[40; 61]);
-        assert_eq!(load(&path).err().unwrap(), "This GIF has 61 frames; the screen takes at most 60.");
+        write_gif(&path, &[40; 150]);
+        let p = load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((p.frames.len(), p.total), (60, 150));
+        assert_eq!(p.delays_ms.iter().sum::<u32>(), 150 * 40);
+        assert!(p.delays_ms.iter().all(|&ms| ms == 80 || ms == 120), "{:?}", p.delays_ms);
+        // Frame i of the file has red = 40·i; the last one kept is number 147 of 0 to 149.
+        let red = |f: usize| p.frames[f].get_pixel(0, 0)[0] as usize;
+        assert_eq!([red(0), red(1), red(59)], [0, 2 * 40, 147 * 40 % 256]);
+    }
+
+    #[test]
+    fn frames_with_no_delay_count_as_100_ms_when_thinned() {
+        let path = temp("fast.gif");
+        write_gif(&path, &[0; 120]);
+        let p = load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(p.delays_ms, [200; 60]);
+    }
+
+    #[test]
+    fn a_gif_cut_short_plays_what_is_there() {
+        let path = temp("cut.gif");
+        write_gif(&path, &[40; 5]);
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() - 12]).unwrap();
+        let p = load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!((3..=5).contains(&p.frames.len()), "{} frames", p.frames.len());
+    }
+
+    /// Nothing bigger than the closest zoom can show is kept, or 60 big frames would fill the memory.
+    #[test]
+    fn huge_animation_frames_are_scaled_down() {
+        let path = temp("huge.gif");
+        let mut enc = GifEncoder::new_with_speed(std::fs::File::create(&path).unwrap(), 30);
+        for _ in 0..2 {
+            enc.encode_frame(Frame::from_parts(RgbaImage::from_pixel(1080, 1920, Rgba([9, 9, 9, 255])), 0, 0, Delay::from_numer_denom_ms(40, 1))).unwrap();
+        }
+        drop(enc);
+        let p = load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((p.size, p.frames[0].dimensions()), ((1080, 1920), (540, 960)));
+    }
+
+    #[test]
+    fn every_kind_of_still_opens() {
+        for ending in ["png", "jpg", "jpeg", "webp", "bmp", "tiff", "gif"] {
+            let path = temp(&format!("still.{ending}"));
+            let img = image::RgbImage::from_pixel(40, 40, image::Rgb([200, 30, 60]));
+            img.save(&path).unwrap();
+            let p = load(&path);
+            std::fs::remove_file(&path).unwrap();
+            let p = p.unwrap_or_else(|e| panic!("{ending}: {e}"));
+            let [r, g, b, _] = pixel(&render(&p, Crop::default()).0[0], 60, 100);
+            assert!(r.abs_diff(200) < 12 && g.abs_diff(30) < 12 && b.abs_diff(60) < 12, "{ending}: {r} {g} {b}");
+        }
+    }
+
+    /// Many "GIFs" on the web are really animated WebP. The library only writes stills, so wrap two of them.
+    #[test]
+    fn animated_webp_plays() {
+        let chunk = |name: &[u8], data: &[u8]| [name, &(data.len() as u32).to_le_bytes(), data, &[0][..data.len() % 2]].concat();
+        let mut body = b"WEBP".to_vec();
+        body.extend(chunk(b"VP8X", &[2, 0, 0, 0, 19, 0, 0, 19, 0, 0]));
+        body.extend(chunk(b"ANIM", &[0; 6]));
+        for red in [10, 200] {
+            let mut still = std::io::Cursor::new(vec![]);
+            image::RgbImage::from_pixel(20, 20, image::Rgb([red, 0, 0])).write_to(&mut still, ImageFormat::WebP).unwrap();
+            // Place, size less one, 80 ms, then the still without its file header.
+            let frame = [&[0, 0, 0, 0, 0, 0, 19, 0, 0, 19, 0, 0, 80, 0, 0, 0], &still.into_inner()[12..]].concat();
+            body.extend(chunk(b"ANMF", &frame));
+        }
+        let path = temp("moving.webp");
+        std::fs::write(&path, chunk(b"RIFF", &body)).unwrap();
+        let p = load(&path);
+        std::fs::remove_file(&path).unwrap();
+        let p = p.unwrap();
+        assert_eq!(p.delays_ms, [80, 80]);
+        assert_eq!([p.frames[0].get_pixel(5, 5)[0], p.frames[1].get_pixel(5, 5)[0]], [10, 200]);
     }
 
     #[test]
     fn big_file_refused() {
         let path = temp("big.png");
-        std::fs::File::create(&path).unwrap().set_len(6 * 1024 * 1024).unwrap();
-        assert_eq!(load(&path).err().unwrap(), "The picture is larger than 5 MB. Choose a smaller one.");
+        std::fs::File::create(&path).unwrap().set_len(MAX_BYTES + 1).unwrap();
+        let said = load(&path).err().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(said, "The picture is larger than 50 MB. Choose a smaller one.");
     }
 
     #[test]

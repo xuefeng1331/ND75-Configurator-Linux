@@ -881,7 +881,9 @@ impl App {
                         let (path, name) = if original {
                             (screen::original()?, "Original picture".to_string())
                         } else {
-                            let file = rfd::AsyncFileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "gif"]).pick_file().await?;
+                            // The chooser tells PHOTO.JPG from photo.jpg, so it is given both.
+                            let endings: Vec<String> = crate::picture::ENDINGS.iter().flat_map(|e| [e.to_string(), e.to_uppercase()]).collect();
+                            let file = rfd::AsyncFileDialog::new().add_filter("Pictures", &endings).pick_file().await?;
                             (file.path().to_path_buf(), file.file_name())
                         };
                         screen::in_background(move || screen::open(&path, name).map(std::sync::Arc::new)).await

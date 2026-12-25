@@ -20,7 +20,7 @@ pub struct Loaded {
     pub picture: Picture,
     /// Each whole frame, scaled down for the preview.
     pub frames: Vec<Handle>,
-    /// The picture's own size.
+    /// The size of the frames kept, which the crop is measured in.
     pub size: (u32, u32),
     /// In the screen's 2 ms units.
     pub delays: Vec<u8>,
@@ -213,7 +213,7 @@ pub fn center(app: &App) -> Element<'_, Message> {
         } else {
             let what = column![
                 t("No picture yet", 16).font(SEMIBOLD),
-                t("PNG, JPEG or GIF,\nup to 5\u{a0}MB", 13).color(MUTED).align_x(Alignment::Center),
+                t("PNG, JPEG, GIF,\nWebP, BMP or TIFF", 13).color(MUTED).align_x(Alignment::Center),
                 space().height(8),
                 small("Choose picture…", primary).press(app.sending.is_none().then_some(Message::ChoosePicture)),
             ];
@@ -280,8 +280,13 @@ pub fn panel(app: &App) -> Element<'_, Message> {
     let idle = app.screen_loading.is_none() && app.sending.is_none();
     let about: Element<Message> = match &app.screen {
         Some(p) => {
-            let kind = if p.frames.len() > 1 { format!("{} frames", p.frames.len()) } else { "Still picture".into() };
-            let words = column![t(&p.name, 14).font(MEDIUM).wrapping(text::Wrapping::None), t(format!("{kind}, {} × {} px", p.size.0, p.size.1), 13).color(MUTED)];
+            let kind = match (p.frames.len(), p.picture.total) {
+                (_, 1) => "Still picture".into(),
+                (kept, total) if kept < total => format!("{kept} of {total} frames"),
+                (_, total) => format!("{total} frames"),
+            };
+            let (w, h) = p.picture.size;
+            let words = column![t(&p.name, 14).font(MEDIUM).wrapping(text::Wrapping::None), t(format!("{kind}, {w} × {h} px"), 13).color(MUTED)];
             appear(std::sync::Arc::as_ptr(p) as usize, words, BAR).into()
         }
         None => app.screen_loading.map_or_else(|| space().into(), |s| prose(s).into()),
@@ -320,7 +325,7 @@ mod tests {
 
     #[test]
     fn upload_job_has_expected_chunk_count() {
-        let p = Picture { frames: vec![RgbaImage::from_pixel(10, 10, Rgba([0, 0, 0, 255]))], delays_ms: vec![0] };
+        let p = Picture::still(RgbaImage::from_pixel(10, 10, Rgba([0, 0, 0, 255])));
         assert_eq!(chunks(&p, Crop::default()).len(), 16);
         assert_eq!(chunk_count(1), 16);
     }
