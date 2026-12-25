@@ -23,12 +23,23 @@ fn ask(t: &mut impl Transport, cmd: u8, count: u8) -> Result<Packet, DeviceError
     Ok(r)
 }
 
+/// Send a command the keyboard must accept. 0xFF means refused (0 and 1 are both normal):
+/// close the session so the keyboard isn't left waiting, and fail.
+fn ask_ok(t: &mut impl Transport, cmd: u8, count: u8) -> Result<Packet, DeviceError> {
+    let r = ask(t, cmd, count)?;
+    if r[3] == 0xFF {
+        ask(t, proto::END, 0)?;
+        return Err(DeviceError::BadReply(format!("the keyboard refused command {cmd:#04x} (status 255)")));
+    }
+    Ok(r)
+}
+
 /// Open a session. A session left half-read (by a crash or another program) answers 0xFF to everything
 /// until the next END, so on refusal close it and open again.
 fn begin(t: &mut impl Transport, open: u8) -> Result<(), DeviceError> {
     if ask(t, open, 0)?[3] == 0xFF {
         ask(t, proto::END, 0)?;
-        ask(t, open, 0)?;
+        ask_ok(t, open, 0)?;
     }
     Ok(())
 }
@@ -85,7 +96,7 @@ pub fn write_layer(t: &mut impl Transport, layer: LayerId, keys: &Layer) -> Resu
         LayerId::Fn => proto::WRITE_FN,
     };
     begin(t, proto::START)?;
-    ask(t, cmd, 9)?;
+    ask_ok(t, cmd, 9)?;
     for p in keys.to_packets() {
         t.send(&p)?;
         pause(50);
@@ -99,7 +110,7 @@ pub fn write_layer(t: &mut impl Transport, layer: LayerId, keys: &Layer) -> Resu
 
 pub fn write_lighting(t: &mut impl Transport, l: &Lighting) -> Result<(), DeviceError> {
     begin(t, proto::START)?;
-    ask(t, proto::WRITE_LIGHT, 1)?;
+    ask_ok(t, proto::WRITE_LIGHT, 1)?;
     t.send(&l.to_packet())?;
     pause(5);
     ask(t, proto::END, 0)?;
@@ -108,7 +119,7 @@ pub fn write_lighting(t: &mut impl Transport, l: &Lighting) -> Result<(), Device
 
 pub fn set_clock(t: &mut impl Transport, now: LocalTime) -> Result<(), DeviceError> {
     begin(t, proto::START)?;
-    ask(t, proto::CLOCK, 1)?;
+    ask_ok(t, proto::CLOCK, 1)?;
     t.send(&proto::clock_packet(now))?;
     pause(5);
     t.recv()?;
@@ -124,7 +135,7 @@ pub fn write_macros(t: &mut impl Transport, macros: &[Macro]) -> Result<(), Devi
         return Err(DeviceError::TooMuchMacroData);
     }
     begin(t, proto::MACRO_START)?;
-    ask(t, proto::WRITE_MACROS, packets.len() as u8)?;
+    ask_ok(t, proto::WRITE_MACROS, packets.len() as u8)?;
     for p in &packets {
         t.send(p)?;
         pause(20);
@@ -141,7 +152,10 @@ pub fn upload_screen(t: &mut impl Transport, chunks: &[Box<[u8; CHUNK]>], progre
     cmd[8..10].copy_from_slice(&(chunks.len() as u16).to_le_bytes());
     t.send(&cmd)?;
     pause(5);
-    t.recv()?;
+    if t.recv()?[3] == 0xFF {
+        ask(t, proto::END, 0)?;
+        return Err(DeviceError::BadReply("the keyboard refused the picture (status 255)".into()));
+    }
     for c in chunks {
         t.send_screen(c)?;
         t.wait_screen_ack()?;
@@ -225,6 +239,27 @@ mod tests {
         read_layer(&mut fake, LayerId::Main).unwrap();
         let cmds: Vec<u8> = fake.sent.iter().map(|p| p[1]).collect();
         assert_eq!(cmds, [0x18, 0x02, 0x18, 0x10, 0x02]);
+    }
+
+    #[test]
+    fn writes_fail_when_the_keyboard_refuses() {
+        let progress = AtomicU32::new(0);
+        let chunk = Box::new([0u8; CHUNK]);
+        let m = Macro { name: "m".into(), events: vec![MacroEvent { usage: 4, down: true, delay_ms: 10 }], mode: 0, count: 0, even: None };
+        let attempts: [&dyn Fn(&mut FakeKeyboard) -> Result<(), DeviceError>; 5] = [
+            &|f| write_layer(f, LayerId::Main, &Layer::defaults()),
+            &|f| write_lighting(f, &Lighting::default_for(10)),
+            &|f| write_macros(f, std::slice::from_ref(&m)),
+            &|f| set_clock(f, LocalTime { year: 2026, month: 12, day: 25, hour: 17, minute: 0, second: 0, weekday: 5 }),
+            &|f| upload_screen(f, std::slice::from_ref(&chunk), &progress),
+        ];
+        for (i, attempt) in attempts.iter().enumerate() {
+            let mut fake = FakeKeyboard::new();
+            fake.status = 0xFF;
+            assert!(matches!(attempt(&mut fake), Err(DeviceError::BadReply(_))), "write {i} reported success");
+            assert_eq!(fake.sent.last().unwrap()[1], proto::END, "write {i} left the session open");
+            assert!(fake.lighting.is_none() && fake.clock.is_none() && fake.macros.is_empty() && fake.screen.is_empty(), "write {i} sent its data");
+        }
     }
 
     #[test]
