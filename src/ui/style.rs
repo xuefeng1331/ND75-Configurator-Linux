@@ -1,7 +1,7 @@
 //! Colours, fonts and widget styles from mockup A.
 
 use iced::font::{Family, Weight};
-use iced::widget::{button, container};
+use iced::widget::{button, container, scrollable};
 use iced::{Border, Color, Font, Theme};
 
 const fn hex(rgb: u32) -> Color {
@@ -46,6 +46,11 @@ pub const BODY: Font = barlow(Weight::Normal);
 pub const MEDIUM: Font = barlow(Weight::Medium);
 pub const SEMIBOLD: Font = barlow(Weight::Semibold);
 pub const CAP_FONT: Font = Font { family: Family::Name("Barlow Semi Condensed"), weight: Weight::Semibold, ..Font::DEFAULT };
+
+/// A thin scrollbar in its own lane beside the content, so it never covers it.
+pub fn thin() -> scrollable::Direction {
+    scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4).spacing(6))
+}
 
 pub fn theme() -> Theme {
     Theme::custom(

@@ -120,7 +120,7 @@ pub fn panel(app: &App) -> Element<'_, Message> {
     if l.effect == OFF {
         body = body.push(text("The lights are off. Pick an effect to turn them on.").size(13.5).color(MUTED));
     }
-    scrollable(body.spacing(14)).height(Fill).into()
+    scrollable(body.spacing(14)).direction(thin()).height(Fill).into()
 }
 
 #[cfg(test)]

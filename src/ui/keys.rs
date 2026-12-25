@@ -154,7 +154,7 @@ pub fn panel(app: &App) -> Element<'_, Message> {
             .on_press(Message::Pick(action))
             .into()
         });
-        scrollable(column(rows).spacing(1)).height(Fill).into()
+        scrollable(column(rows).spacing(1)).direction(thin()).height(Fill).into()
     };
 
     column![heading, now_card, search, chips, container(list).height(Fill).padding(1).style(card), reset].spacing(14).into()
