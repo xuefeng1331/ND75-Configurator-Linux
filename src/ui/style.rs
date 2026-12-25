@@ -1,13 +1,12 @@
 //! Colours, type, sizes and widget styles. Styles read how far along each state is, so they fade between looks.
 
 use iced::font::{Family, Weight};
-use iced::overlay::menu;
-use iced::widget::{Text, button, canvas, column, container, pick_list, row, scrollable, slider, space, stack, text, text_input};
+use iced::widget::{Text, button, canvas, column, container, row, scrollable, slider, space, stack, text, text_input};
 use iced::{Alignment, Border, Color, Element, Fill, Font, Length, Padding, Pixels, Theme};
 
 use super::Message;
 use super::color::mix;
-use super::motion::{self, Eased, Feel, Look};
+use super::motion::{self, Eased, Feel, Look, Wheel};
 
 const fn hex(rgb: u32) -> Color {
     Color::from_rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
@@ -121,13 +120,13 @@ fn scrollbar() -> scrollable::Scrollbar {
 /// Content that scrolls. Its lane is always kept free, so nothing moves when the bar appears.
 pub fn scroll<'a>(id: &'static str, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     let content = container(content).width(Fill).padding(Padding { right: LANE, ..Padding::ZERO });
-    motion::ease(|feel| scrollable(content).id(id).height(Fill).direction(scrollable::Direction::Vertical(scrollbar())).style(rails(feel)).into()).lane(LANE).into()
+    motion::ease(|feel| scrollable(content).id(id).height(Fill).direction(scrollable::Direction::Vertical(scrollbar())).style(rails(feel)).into()).lane(LANE).rolls(Wheel::Down).into()
 }
 
 /// The same, sideways.
 pub fn scroll_across<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     let content = container(content).padding(Padding { bottom: LANE, ..Padding::ZERO });
-    motion::ease(|feel| scrollable(content).direction(scrollable::Direction::Horizontal(scrollbar())).style(rails(feel)).into()).into()
+    motion::ease(|feel| scrollable(content).direction(scrollable::Direction::Horizontal(scrollbar())).style(rails(feel)).into()).rolls(Wheel::Across).into()
 }
 
 /// What stands in the lane when everything already fits: the same bar, greyed out.
@@ -284,8 +283,8 @@ pub fn effect_button(l: &Look) -> button::Style {
     face(lit(blend(PANEL, SIGNAL, l.on), l), blend(blend(MUTED, TEXT, l.hover * 0.6), ON_SIGNAL, l.on), CLEAR, 6.0)
 }
 
-/// The small arrow at the end of a list that opens.
-struct Chevron;
+/// The small arrow at the end of a list that opens. It flips over as the list does.
+struct Chevron(Feel);
 
 impl canvas::Program<Message> for Chevron {
     type State = ();
@@ -293,18 +292,25 @@ impl canvas::Program<Message> for Chevron {
     fn draw(&self, _: &(), renderer: &iced::Renderer, _: &Theme, b: iced::Rectangle, _: iced::mouse::Cursor) -> Vec<canvas::Geometry> {
         let mut f = canvas::Frame::new(renderer, b.size());
         let (w, h) = (b.width, b.height);
+        let Look { on, live, .. } = self.0.get();
+        let dip = (h / 2.0 - 1.0) * (1.0 - 2.0 * on);
         let line = canvas::Path::new(|p| {
-            p.move_to(iced::Point::new(1.0, 1.0));
-            p.line_to(iced::Point::new(w / 2.0, h - 1.0));
-            p.line_to(iced::Point::new(w - 1.0, 1.0));
+            p.move_to(iced::Point::new(1.0, h / 2.0 - dip));
+            p.line_to(iced::Point::new(w / 2.0, h / 2.0 + dip));
+            p.line_to(iced::Point::new(w - 1.0, h / 2.0 - dip));
         });
-        f.stroke(&line, canvas::Stroke::default().with_color(MUTED).with_width(1.5));
+        f.stroke(&line, canvas::Stroke::default().with_color(blend(OFF, MUTED, live)).with_width(1.5));
         vec![f.into_geometry()]
     }
 }
 
-pub fn chevron<'a>() -> Element<'a, Message> {
-    container(level(canvas(Chevron).width(10).height(6))).align_right(Fill).center_y(Fill).padding(Padding { right: 12.0, ..Padding::ZERO }).into()
+/// A field that opens a list under it: the name of what is chosen, or a hint.
+pub fn picker<'a>(chosen: Option<&'a str>, hint: &'a str, open: bool) -> Act<'a> {
+    let feel = Feel::default();
+    let name = container(t(chosen.unwrap_or(hint), 14).wrapping(text::Wrapping::None)).width(Fill).clip(true);
+    let words = if chosen.is_some() { TEXT } else { MUTED };
+    let paint = move |l: &Look| face(DESK, blend(OFF, words, l.live), blend(blend(LINE, THUMB, l.hover), SIGNAL, l.on), 8.0);
+    act(row![name, level(canvas(Chevron(feel.clone())).width(10).height(6))].spacing(8).align_y(Alignment::Center), paint).feel(feel).on(open).row()
 }
 
 /// A + or ×, drawn in lines so it sits exactly in the middle. It takes the button's own text colour.
@@ -494,28 +500,6 @@ pub fn field_off<'a>(input: text_input::TextInput<'a, Message>, size: u16) -> El
 
 fn typed(background: Color, value: Color) -> text_input::Style {
     text_input::Style { background: background.into(), border: Border::default(), icon: MUTED, placeholder: MUTED, value, selection: Color { a: 0.35, ..SIGNAL } }
-}
-
-/// The saved-setups list, closed and open.
-pub fn picker(feel: Feel) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style {
-    move |_, _| pick_list::Style {
-        text_color: TEXT,
-        placeholder_color: MUTED,
-        handle_color: MUTED,
-        background: DESK.into(),
-        border: Border { color: mix(LINE, THUMB, feel.get().hover), width: 1.0, radius: 8.0.into() },
-    }
-}
-
-pub fn picker_menu(_: &Theme) -> menu::Style {
-    menu::Style {
-        background: RAISED.into(),
-        border: Border { color: SEG_ON, width: 1.0, radius: 8.0.into() },
-        text_color: TEXT,
-        selected_text_color: TEXT,
-        selected_background: SEG_ON.into(),
-        shadow: shadow(0.4, 6.0),
-    }
 }
 
 /// A group of controls under its name.

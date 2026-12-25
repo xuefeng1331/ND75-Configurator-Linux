@@ -9,7 +9,8 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use iced::advanced::widget::{Id, Operation, Tree, operation::Focusable, tree};
+use iced::advanced::widget::operation::{Focusable, Scrollable, scrollable::AbsoluteOffset};
+use iced::advanced::widget::{Id, Operation, Tree, tree};
 use iced::advanced::{Clipboard, Layout, Renderer as _, Shell, Widget, layout, overlay, renderer};
 use iced::animation::{Easing, Float};
 use iced::widget::container;
@@ -128,6 +129,59 @@ pub struct Look {
 
 pub type Feel = Rc<Cell<Look>>;
 
+/// Which way the wheel moves what scrolls.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Wheel {
+    Down,
+    Across,
+}
+
+/// A list on its way to where the wheel sent it.
+struct Roll {
+    from: Vector,
+    to: Vector,
+    /// Where it was last put.
+    set: Vector,
+    along: Animation<bool>,
+}
+
+impl Roll {
+    fn new(from: Vector, to: Vector, now: Instant) -> Roll {
+        Roll { from, to, set: from, along: timed(false, ENTER, Easing::EaseOutCubic).go(true, now) }
+    }
+
+    /// In whole pixels, so the text stays sharp on the way.
+    fn at(&self, now: Instant) -> Vector {
+        let v = self.from + (self.to - self.from) * self.along.interpolate(0.0, 1.0, now);
+        Vector::new(v.x.round(), v.y.round())
+    }
+}
+
+/// Reads how far a list is scrolled, and scrolls it if told where to.
+struct Place {
+    at: Vector,
+    to: Option<Vector>,
+}
+
+impl Operation for Place {
+    /// Lists inside the list look after themselves.
+    fn traverse(&mut self, _: &mut dyn FnMut(&mut dyn Operation)) {}
+
+    fn scrollable(&mut self, _: Option<&Id>, _: Rectangle, _: Rectangle, at: Vector, list: &mut dyn Scrollable) {
+        self.at = at;
+        if let Some(to) = self.to {
+            list.scroll_to(AbsoluteOffset { x: Some(to.x), y: Some(to.y) });
+        }
+    }
+}
+
+/// Where `list` is scrolled to, before it is scrolled to `to`.
+fn place(list: &mut Element<'_, Message>, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, to: Option<Vector>) -> Vector {
+    let mut place = Place { at: Vector::ZERO, to };
+    list.as_widget_mut().operate(tree, layout, renderer, &mut place);
+    place.at
+}
+
 /// What a widget's states should be now.
 #[derive(Clone, Copy, Default)]
 struct Want {
@@ -154,6 +208,7 @@ struct State {
     shows: Option<(u64, i32)>,
     enter: Animation<bool>,
     from: f32,
+    roll: Option<Roll>,
     held: bool,
     now: Instant,
 }
@@ -171,6 +226,7 @@ impl State {
             shows: None,
             enter: arriving(true),
             from: 0.0,
+            roll: None,
             held: false,
             now: Instant::now(),
         }
@@ -228,6 +284,7 @@ pub struct Eased<'a> {
     squeeze: bool,
     typed: bool,
     glides: bool,
+    wheel: Option<Wheel>,
     shows: Option<(u64, i32, Color)>,
     shift: Vector,
     scale: f32,
@@ -254,6 +311,7 @@ pub fn ease_with<'a>(feel: Feel, make: impl FnOnce(Feel) -> Element<'a, Message>
         squeeze: false,
         typed: false,
         glides: false,
+        wheel: None,
         shows: None,
         shift: Vector::ZERO,
         scale: 1.0,
@@ -296,6 +354,11 @@ impl<'a> Eased<'a> {
         Eased { glides: true, ..self }
     }
 
+    /// Around a list: the wheel rolls it along instead of making it jump.
+    pub fn rolls(self, wheel: Wheel) -> Self {
+        Eased { wheel: Some(wheel), ..self }
+    }
+
     /// Fades in over `ground` when it first shows and whenever `key` changes; if `place` changed
     /// too, it comes from that side.
     pub fn shows(self, key: u64, place: i32, ground: Color) -> Self {
@@ -324,6 +387,7 @@ impl<'a> Eased<'a> {
 }
 
 /// A box over the page, `p` of the way in: the box comes first, what's in it right behind.
+/// It comes from the side it hangs on: `origin` 0 is its top, 1 its bottom.
 pub fn popup<'a>(content: impl Into<Element<'a, Message>>, padding: f32, paint: fn(&Theme) -> container::Style, ground: Color, p: f32, origin: f32) -> Eased<'a> {
     let (outer, inner) = ((p * 2.0).min(1.0), (p * 2.0 - 1.0).max(0.0));
     let content = wrap(content).veil(ground, 1.0 - inner);
@@ -337,7 +401,8 @@ pub fn popup<'a>(content: impl Into<Element<'a, Message>>, padding: f32, paint: 
             ..s
         }
     };
-    wrap(container(content).padding(padding).style(paint)).placed(Vector::new(0.0, (1.0 - p) * TRAVEL), 0.98 + 0.02 * p, origin)
+    let from = if origin == 0.0 { -TRAVEL } else { TRAVEL };
+    wrap(container(content).padding(padding).style(paint)).placed(Vector::new(0.0, (1.0 - p) * from), 0.98 + 0.02 * p, origin)
 }
 
 /// Finds out whether a text field has the keyboard.
@@ -390,10 +455,50 @@ impl Widget<Message, Theme, Renderer> for Eased<'_> {
 
     fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, viewport: &Rectangle) {
         let cursor = if self.inert { mouse::Cursor::Unavailable } else { cursor };
-        if !self.inert || matches!(event, Event::Window(_)) {
-            self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
-        }
         let b = layout.bounds();
+        let child = &mut tree.children[0];
+        let list = &mut self.content;
+        let roll = &mut tree.state.downcast_mut::<State>().roll;
+        // A mouse wheel turns in steps. Touchpads send every pixel and need no help.
+        let mut turn = None;
+        if let (Some(wheel), Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x, y } })) = (self.wheel, event)
+            && cursor.is_over(b)
+        {
+            // The list works out itself where the turn leads, from where the last one does.
+            let at = place(list, child, layout, renderer, None);
+            let to = roll.as_ref().map_or(at, |r| r.to);
+            place(list, child, layout, renderer, Some(to));
+            // Sideways lists follow the wheel with and without Shift, which swaps the two.
+            let (x, y) = if wheel == Wheel::Across { (x + y, x + y) } else { (*x, *y) };
+            turn = Some((at, to, Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x, y } })));
+        }
+        if let (Some(r), Event::Window(window::Event::RedrawRequested(now))) = (&mut *roll, event) {
+            let going = r.along.is_animating(*now);
+            if place(list, child, layout, renderer, None) == r.set {
+                r.set = r.at(*now);
+                place(list, child, layout, renderer, Some(r.set));
+                if going {
+                    shell.request_redraw();
+                } else {
+                    *roll = None;
+                }
+            } else {
+                // Something else moved it: the bar, a touchpad, a new search.
+                *roll = None;
+            }
+        }
+        if !self.inert || matches!(event, Event::Window(_)) {
+            let event = turn.as_ref().map_or(event, |t| &t.2);
+            list.as_widget_mut().update(child, event, layout, cursor, renderer, clipboard, shell, viewport);
+        }
+        if let Some((at, to, _)) = turn {
+            let next = place(list, child, layout, renderer, None);
+            place(list, child, layout, renderer, Some(at));
+            if next != to {
+                *roll = Some(Roll::new(at, next, Instant::now()));
+                shell.request_redraw();
+            }
+        }
         let zone = self.lane.map_or(b, |w| Rectangle { x: b.x + b.width - w, width: w, ..b });
         let over = self.live && cursor.is_over(zone);
         let s = tree.state.downcast_mut::<State>();
@@ -555,5 +660,15 @@ mod tests {
         let mid = b.interpolate(0.0, 1.0, at(t0, 30));
         turn(&mut b, false, at(t0, 30));
         assert!((b.interpolate(0.0, 1.0, at(t0, 30)) - mid).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_turned_list_rolls_to_its_place_in_whole_pixels_and_never_back() {
+        let t0 = Instant::now();
+        let r = Roll::new(Vector::new(0.0, 10.0), Vector::new(0.0, 70.0), t0);
+        let ys: Vec<f32> = (0..=ENTER).step_by(10).map(|ms| r.at(at(t0, ms)).y).collect();
+        assert_eq!((ys[0], ys[ys.len() - 1]), (10.0, 70.0));
+        assert!(ys.windows(2).all(|w| w[0] <= w[1]) && ys.iter().all(|y| y.fract() == 0.0), "{ys:?}");
+        assert!(ys[5] > 40.0, "most of the way comes first: {ys:?}");
     }
 }

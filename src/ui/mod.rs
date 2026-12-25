@@ -12,7 +12,7 @@ mod toast;
 
 use std::time::{Duration, Instant};
 
-use iced::widget::{canvas, center, column, container, opaque, pick_list, responsive, row, space, stack, text, text_input};
+use iced::widget::{canvas, center, column, container, mouse_area, opaque, responsive, row, space, stack, text, text_input};
 use iced::{Alignment, Animation, Element, Fill, Size, Subscription, Task, clipboard, window};
 
 use crate::device::DeviceError;
@@ -102,6 +102,8 @@ pub enum Message {
     ToastHold(u64, bool),
     ToastDismiss(u64),
     LightHex(String),
+    /// Opens or closes the saved-setups list.
+    SetupsMenu(bool),
     LoadSetup(String),
     /// Show the name field for "Save as…".
     NameSetup,
@@ -168,6 +170,8 @@ struct App {
     /// The question and the key picker, drawn until they have left.
     dialog_over: Over<Dialog>,
     adder_over: Over<macros::Adder>,
+    setups_open: bool,
+    setups_over: Over<()>,
     /// The caps coming up out of the blank board once their layer is read.
     awake: Animation<bool>,
     /// The light the drawing shows, the one it fades from, and how much of that is left.
@@ -307,6 +311,8 @@ impl App {
             thumbs: std::array::from_fn(|_| settling(0.0)),
             dialog_over: Over::new(),
             adder_over: Over::new(),
+            setups_open: false,
+            setups_over: Over::new(),
             awake: arriving(false),
             light: Lighting::default_for(crate::proto::lighting::OFF),
             light_was: Lighting::default_for(crate::proto::lighting::OFF),
@@ -357,7 +363,7 @@ impl App {
         } else if !self.toasts.is_empty() {
             subs.push(iced::time::every(Duration::from_millis(100)).map(Message::Frame));
         }
-        if self.dialog.is_some() || self.naming.is_some() {
+        if self.dialog.is_some() || self.naming.is_some() || self.setups_open {
             subs.push(iced::event::listen_with(|e, _, _| match e {
                 iced::Event::Keyboard(Key::KeyPressed { key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape), .. }) => Some(Message::Cancel),
                 _ => None,
@@ -416,6 +422,7 @@ impl App {
             || self.thumbs.iter().any(|t| t.is_animating(now))
             || self.dialog_over.moving(now)
             || self.adder_over.moving(now)
+            || self.setups_over.moving(now)
             || self.awake.is_animating(now)
             || self.light_left.is_animating(now)
             || self.rows.moving(now)
@@ -445,6 +452,7 @@ impl App {
         }
         self.dialog_over.follow(&self.dialog, now);
         self.adder_over.follow(&self.adder, now);
+        self.setups_over.follow(&self.setups_open.then_some(()), now);
         self.rows.follow(self.macro_at(), events, now);
         let i = index(self.layer);
         turn(&mut self.awake, self.edit[i].is_some() && self.keyboard[i].is_some(), now);
@@ -571,6 +579,10 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         self.now = Instant::now();
+        // Anything done from the top bar closes the setups list that hangs from it.
+        if matches!(message, Message::Cancel | Message::LoadSetup(_) | Message::NameSetup | Message::AskDeleteSetup | Message::Import | Message::Export) {
+            self.setups_open = false;
+        }
         let task = self.handle(message);
         self.settle();
         task
@@ -1065,6 +1077,7 @@ impl App {
                 })
             }
             Message::Cancel => (self.dialog, self.naming) = (None, None),
+            Message::SetupsMenu(open) => self.setups_open = open,
             Message::LoadSetup(name) => {
                 if let (true, Some(i)) = (self.keys_ready(), self.state.setups.iter().position(|s| s.name == name)) {
                     return self.confirm_load(self.state.setups[i].clone(), "Loaded", Some(i));
@@ -1216,11 +1229,15 @@ impl App {
 
     fn view(&self) -> Element<'_, Message> {
         let files = |name, on: Message| small(name, plain).press(self.keys_ready().then_some(on));
-        let top = container(row![t("ND75", 16).font(SEMIBOLD), space().width(Fill), self.setups(), files("Import", Message::Import), files("Export", Message::Export)].spacing(8).align_y(Alignment::Center))
-            .height(BAR_HEIGHT)
-            .padding(iced::Padding { left: LEFT, right: RIGHT, ..iced::Padding::ZERO })
-            .align_y(Alignment::Center)
-            .style(fill(BAR));
+        // Over the page, so the setups list can hang down from it.
+        let title = container(t("ND75", 16).font(SEMIBOLD)).height(CONTROL).align_y(Alignment::Center);
+        let top = container(row![title, space().width(Fill), self.setups(), files("Import", Message::Import), files("Export", Message::Export)].spacing(8))
+            .padding(iced::Padding { top: (BAR_HEIGHT - CONTROL) / 2.0, left: LEFT, right: RIGHT, bottom: 0.0 });
+        let outside: Element<Message> = if self.setups_open {
+            opaque(mouse_area(space().width(Fill).height(Fill)).on_press(Message::SetupsMenu(false)))
+        } else {
+            space().into()
+        };
 
         let away = |why, command| appear("away", self.away(why, command), DESK).into();
         let middle: Element<Message> = match &self.conn {
@@ -1231,7 +1248,7 @@ impl App {
             Conn::NoPermission => away(DeviceError::NoPermission, true),
         };
 
-        let base = column![top, hrule(), row![self.rail(), vrule(), middle].height(Fill), hrule(), self.status()];
+        let base = column![container(space()).width(Fill).height(BAR_HEIGHT).style(fill(BAR)), hrule(), row![self.rail(), vrule(), middle].height(Fill), hrule(), self.status()];
         let dialog: Element<Message> = match self.dialog_over.view(self.now) {
             None => space().into(),
             Some((d, open)) => {
@@ -1246,8 +1263,8 @@ impl App {
                 wrap(opaque(shade)).inert(self.dialog.is_none()).into()
             }
         };
-        // Always the same three layers, so a message or a question never resets the page under it.
-        stack![base, self.toasts.view(self.now), dialog].into()
+        // Always the same layers, so a message or a question never resets the page under it.
+        stack![base, outside, top, self.toasts.view(self.now), dialog].into()
     }
 
     /// The saved-setups list with Save as… and Delete, or the name field while saving.
@@ -1259,17 +1276,33 @@ impl App {
                 small("Cancel", plain).press(Message::Cancel),
             ],
             None => {
-                let names: Vec<String> = self.state.setups.iter().map(|s| s.name.clone()).collect();
-                let chosen = self.setup_sel.map(|i| self.state.setups[i].name.clone());
-                let list = pick_list(names, chosen, Message::LoadSetup).placeholder("Saved setups").text_size(14).text_line_height(iced::Pixels(20.0)).padding([6, 12]).width(200).menu_style(picker_menu);
+                let chosen = self.setup_sel.map(|i| self.state.setups[i].name.as_str());
+                let list = picker(chosen, "Saved setups", self.setups_open).wide(200.0).press(self.keys_ready().then_some(Message::SetupsMenu(!self.setups_open)));
                 row![
-                    stack![ease(|feel| list.handle(pick_list::Handle::None).style(picker(feel)).into()), chevron()],
+                    column![list].push(self.setups_over.view(self.now).map(|(_, open)| self.setups_menu(open))).spacing(4),
                     small("Save as…", plain).press(self.keys_ready().then_some(Message::NameSetup)),
                     small("Delete", plain).press(self.setup_sel.map(|_| Message::AskDeleteSetup)),
                 ]
             }
         };
-        appear(self.naming.is_some(), controls.spacing(8).align_y(Alignment::Center), BAR).into()
+        appear(self.naming.is_some(), controls.spacing(8), BAR).into()
+    }
+
+    /// The saved setups under their field, `open` of the way out.
+    fn setups_menu(&self, open: f32) -> Element<'_, Message> {
+        const ROW: f32 = 32.0;
+        const SHOWN: usize = 8;
+        let rows = column(self.state.setups.iter().enumerate().map(|(i, s)| {
+            let name = container(t(&s.name, 14).wrapping(text::Wrapping::None)).width(Fill).clip(true);
+            act(name, list_row).wide(Fill).tall(ROW).side(8.0).row().on(self.setup_sel == Some(i)).press(Message::LoadSetup(s.name.clone())).into()
+        }));
+        let list: Element<Message> = match self.state.setups.len() {
+            0 => container(quiet("Nothing saved yet")).padding([6, 8]).into(),
+            n if n > SHOWN => container(scroll("setups", rows)).height(ROW * SHOWN as f32).into(),
+            _ => rows.into(),
+        };
+        let body = container(list).width(192);
+        wrap(popup(opaque(body), 4.0, raised, RAISED, open, 0.0)).inert(!self.setups_open).into()
     }
 
     /// The pages, over a mark that slides to the open one.
@@ -1551,6 +1584,23 @@ mod tests {
         std::thread::sleep(Duration::from_millis(170));
         let _ = app.update(Message::Frame(Instant::now()));
         assert!(app.dialog_over.view(app.now).is_none() && !app.moving());
+    }
+
+    #[test]
+    fn the_setups_list_closes_on_any_choice_and_is_drawn_while_it_leaves() {
+        let mut app = test_app("setups-menu");
+        app.state.setups.push(store::Setup::new("A".into(), &Layer::defaults(), &Layer::defaults(), vec![]));
+        for choice in [Message::LoadSetup("A".into()), Message::NameSetup, Message::Cancel, Message::SetupsMenu(false)] {
+            app.naming = None;
+            let _ = app.update(Message::SetupsMenu(true));
+            assert!(app.setups_open && app.moving());
+            std::thread::sleep(Duration::from_millis(60));
+            let _ = app.update(choice.clone());
+            assert!(!app.setups_open && app.setups_over.view(app.now).is_some(), "{choice:?}");
+            std::thread::sleep(Duration::from_millis(220));
+            let _ = app.update(Message::Frame(Instant::now()));
+            assert!(app.setups_over.view(app.now).is_none(), "{choice:?}");
+        }
     }
 
     #[test]
