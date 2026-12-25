@@ -1,8 +1,9 @@
 //! The Keys page's right panel: what the selected keys do, and the picker that changes it.
 
-use iced::widget::{button, column, container, row, space, text, text_input};
-use iced::{Alignment, Element, Fill};
+use iced::widget::{column, container, row, space, text_input};
+use iced::{Alignment, Element, Fill, Padding};
 
+use super::motion::appear;
 use super::style::*;
 use super::{App, Message, index};
 use crate::proto::codes::{CHOICES, Category, label, matches};
@@ -44,6 +45,9 @@ fn does(k: &PhysKey, id: LayerId, a: Action, names: &[String]) -> String {
     }
 }
 
+/// The list of what a key can do, so it can go back to its top.
+pub const CHOICE_LIST: &str = "key-choices";
+
 const CATEGORIES: [Category; 7] =
     [Category::LettersNumbers, Category::FKeysNav, Category::Modifiers, Category::Numpad, Category::Media, Category::Mouse, Category::Macros];
 
@@ -53,7 +57,7 @@ pub fn panel(app: &App) -> Element<'_, Message> {
     let names: Vec<String> = app.state.macros.iter().map(|m| m.name.clone()).collect();
     let keys: Vec<&PhysKey> = app.selected.iter().map(|&i| &KEYS[i]).collect();
     let layer_name = if id == LayerId::Main { "Main layer" } else { "Fn layer" };
-    let reset = button(text("Reset keyboard…").size(13.5)).style(plain).padding([7, 14]).on_press(Message::AskReset);
+    let reset = small("Reset keyboard…", plain).press(Message::AskReset);
 
     if keys.is_empty() {
         return column![space().height(Fill), reset].into();
@@ -66,39 +70,27 @@ pub fn panel(app: &App) -> Element<'_, Message> {
     let now = if current.iter().all(|a| *a == current[0]) { does(keys[0], id, current[0], &names) } else { "Different things".into() };
     let restorable = current.iter().any(|a| *a != Action::Default);
 
-    let heading = column![text(title).font(SEMIBOLD).size(19), text(layer_name).size(13.5).color(MUTED)].spacing(2);
+    let heading = column![t(title, 20).font(SEMIBOLD), caption(layer_name)].spacing(4);
     let now_card = container(
         row![
-            column![text("Does now").size(12.5).color(MUTED), text(now).font(SEMIBOLD).size(15)].spacing(1),
-            space().width(Fill),
-            button(text("Restore default").size(13).font(SEMIBOLD))
-                .style(plain)
-                .padding([6, 12])
-                .on_press_maybe(restorable.then_some(Message::Pick(Action::Default))),
+            column![caption("Does now"), t(now, 14).font(SEMIBOLD)].width(Fill),
+            small("Restore default", plain).press(restorable.then_some(Message::Pick(Action::Default))),
         ]
         .align_y(Alignment::Center)
         .spacing(8),
     )
-    .padding([10, 12])
+    .padding([8, 12])
     .style(card);
 
-    let search = text_input("Search, e.g. volume, mouse, macro", &app.search)
-        .on_input(Message::Search)
-        .padding([9, 12])
-        .size(14)
-        .style(field);
+    let search = field(text_input("Search, e.g. volume, mouse, macro", &app.search).on_input(Message::Search).padding([6, 12]), 14);
 
     let chips = row(CATEGORIES.iter().map(|&c| {
         let on = app.search.trim().is_empty() && app.category == c;
-        button(text(c.title()).size(13).font(MEDIUM))
-            .padding([4, 10])
-            .style(move |_, status| chip(on)(status))
-            .on_press(Message::Category(c))
-            .into()
+        act(t(c.title(), 12).font(MEDIUM), chip).tall(28.0).side(8.0).on(on).press(Message::Category(c)).into()
     }))
-    .spacing(6)
+    .spacing(4)
     .wrap()
-    .vertical_spacing(6);
+    .vertical_spacing(4);
 
     // Every offered action, filtered by the search words or else by the chosen category.
     let macros: Vec<(String, Action)> = app
@@ -126,7 +118,7 @@ pub fn panel(app: &App) -> Element<'_, Message> {
     };
     let list: Element<Message> = if offered.is_empty() {
         let why = if query.is_empty() { "No macros yet. Make one on the Macros page." } else { "Nothing matches. Try another word." };
-        container(prose(why)).padding([8, 12]).into()
+        container(prose(why)).padding([6, 8]).into()
     } else {
         let rows = offered.into_iter().map(|(text_label, action)| {
             // Where else this action sits, among keys changed on this layer.
@@ -136,20 +128,16 @@ pub fn panel(app: &App) -> Element<'_, Message> {
                 .find(|(i, k)| !app.selected.contains(i) && layer.0[k.index()] == action && action != k.default)
                 .map(|(_, k)| format!("on {}", name(k)));
             let here = current.len() == 1 && current[0] == action;
-            button(
-                row![text(text_label).size(14), space().width(Fill), text(elsewhere.unwrap_or_default()).size(12.5).color(MUTED)]
-                    .align_y(Alignment::Center),
-            )
-            .width(Fill)
-            .padding([8, 12])
-            .style(move |_, status| list_row(here)(status))
-            .on_press(Message::Pick(action))
-            .into()
+            act(row![t(text_label, 14).width(Fill), quiet(elsewhere.unwrap_or_default())].spacing(8), list_row).wide(Fill).side(8.0).row().on(here).press(Message::Pick(action)).into()
         });
-        scroll(column(rows).spacing(1)).height(Fill).into()
+        scroll(CHOICE_LIST, column(rows))
     };
 
-    column![heading, now_card, search, chips, container(list).height(Fill).padding(1).style(card), reset].spacing(14).into()
+    // Another category fades in; typing only narrows the list, so that doesn't.
+    let shown = (query.is_empty()).then_some(app.category.title());
+    // The scrollbar's lane is the card's right margin.
+    let list = container(appear(shown, container(list).width(Fill).height(Fill), PANEL)).height(Fill).padding(Padding { right: 1.0, ..Padding::new(4.0) }).style(card);
+    column![heading, now_card, search, chips, list, reset].spacing(16).into()
 }
 
 #[cfg(test)]

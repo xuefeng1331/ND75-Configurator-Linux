@@ -2,11 +2,11 @@
 
 use std::time::{Duration, Instant};
 
-use iced::animation::Easing;
-use iced::widget::{container, float, keyed_column, mouse_area, row, space, text};
+use iced::widget::{container, keyed_column, mouse_area, row};
 use iced::{Animation, Element, Fill, Padding, Vector};
 
 use super::Message;
+use super::motion::{arriving, turn, wrap};
 use super::style::*;
 
 const STAY: Duration = Duration::from_secs(3);
@@ -14,7 +14,7 @@ const STAY: Duration = Duration::from_secs(3);
 const MOST: usize = 4;
 const WIDTH: f32 = 320.0;
 /// Kept clear of the window's edge.
-const MARGIN: f32 = 16.0;
+const MARGIN: f32 = RIGHT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -53,7 +53,7 @@ impl Toasts {
         }
         // Messages that arrive together come in one after the other.
         let waiting = self.list.iter().filter(|t| !t.shown.value()).count() as u32;
-        let shown = Animation::new(false).duration(Duration::from_millis(220)).easing(Easing::EaseOutCubic).delay(Duration::from_millis(60) * waiting);
+        let shown = arriving(false).delay(Duration::from_millis(30) * waiting);
         self.list.push(Toast { id: self.next, kind, text, shown, leaves: None, held: false });
         self.next += 1;
     }
@@ -70,7 +70,7 @@ impl Toasts {
                         t.leaves = Some(now + STAY);
                     }
                 }
-                Some(at) if now >= at && t.shown.value() => t.shown.go_mut(false, now),
+                Some(at) if now >= at && t.shown.value() => turn(&mut t.shown, false, now),
                 Some(_) => {}
             }
         }
@@ -105,29 +105,25 @@ impl Toasts {
     }
 
     pub fn view(&self, now: Instant) -> Element<'_, Message> {
-        let cards = self.list.iter().map(|t| {
-            let color = match t.kind {
+        let cards = self.list.iter().map(|m| {
+            let color = match m.kind {
                 Kind::Good => GOOD,
                 Kind::Info => SIGNAL,
                 Kind::Warning => AMBER,
                 Kind::Error => DANGER,
             };
-            let dot = container(space().width(8).height(8)).style(move |_| container::Style {
-                background: Some(color.into()),
-                border: iced::Border { radius: 4.0.into(), ..Default::default() },
-                ..Default::default()
-            });
-            // The dot is centred on the first line's lowercase letters, not on its box.
-            let line = row![container(dot).padding(Padding { top: 7.0, ..Padding::ZERO }), text(glue(&t.text)).size(13.5).line_height(1.45).width(Fill)].spacing(10);
-            let card = container(line).width(WIDTH).padding([10, 14]).style(raised);
-            let away = (1.0 - t.shown.interpolate(0.0, 1.0, now)) * (WIDTH + MARGIN + 8.0);
-            let area = mouse_area(card).on_enter(Message::ToastHold(t.id, true)).on_exit(Message::ToastHold(t.id, false)).on_press(Message::ToastDismiss(t.id));
-            (t.id, float(area).translate(move |_, _| Vector::new(away, 0.0)).into())
+            // The dot is centred on the first line's letters, not on its box.
+            let line = row![container(dot(color)).padding(Padding { top: 7.0, ..Padding::ZERO }), t(glue(&m.text), 14).width(Fill)].spacing(12);
+            let card = container(line).width(WIDTH).padding([12, 16]).style(raised);
+            let away = (1.0 - m.shown.interpolate(0.0, 1.0, now)) * (WIDTH + MARGIN + 8.0);
+            let area = mouse_area(card).on_enter(Message::ToastHold(m.id, true)).on_exit(Message::ToastHold(m.id, false)).on_press(Message::ToastDismiss(m.id));
+            // The others make room, or close up, by sliding.
+            (m.id, wrap(area).placed(Vector::new(away, 0.0), 1.0, 0.5).glide().into())
         });
         container(keyed_column(cards).spacing(8))
             .align_right(Fill)
             .align_bottom(Fill)
-            .padding(Padding { right: MARGIN, bottom: STATUS_HEIGHT + 14.0, ..Padding::ZERO })
+            .padding(Padding { right: MARGIN, bottom: BAR_HEIGHT + MARGIN, ..Padding::ZERO })
             .into()
     }
 
@@ -208,7 +204,9 @@ mod tests {
         t.tick(start);
         t.dismiss(0, start + ms(500));
         t.tick(start + ms(500));
-        t.tick(start + ms(900));
+        t.tick(start + ms(640));
+        assert_eq!(t.texts(), ["a"], "it slides out first");
+        t.tick(start + ms(660));
         assert!(t.is_empty());
     }
 }

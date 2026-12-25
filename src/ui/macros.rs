@@ -1,13 +1,13 @@
 //! The Macros page: record keystrokes with their delays, pick how a macro runs.
 
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use iced::animation::Easing;
 use iced::keyboard::key::Code;
-use iced::widget::{button, column, container, float, mouse_area, opaque, radio, row, space, stack, text, text_input};
+use iced::widget::{column, container, mouse_area, opaque, row, space, stack, text_input};
 use iced::{Alignment, Animation, Element, Fill, Padding, Vector, mouse};
 
+use super::motion::{appear, flash, popup, settling, wrap};
 use super::style::*;
 use super::{App, Message, Thumb};
 use crate::proto::codes::{CHOICES, Choice, label, matches};
@@ -30,12 +30,14 @@ pub const SEARCH: &str = "adder-search";
 
 /// How many macros the list shows before it scrolls.
 const SHOWN: usize = 5;
-const ROW: f32 = 34.0;
+const ROW: f32 = 32.0;
+/// A key event, a little taller for the fields in it.
+const EVENT: f32 = 36.0;
 /// A row in the key picker, and how many show.
-const OFFER: f32 = 30.0;
+const OFFER: f32 = 32.0;
 const OFFERS_SHOWN: usize = 5;
 /// The strip under the events that holds the +.
-const FOOT: f32 = 50.0;
+const FOOT: f32 = 48.0;
 
 /// Every plain key and modifier from the Keys page's list, as keyboard usages.
 static KEY_CHOICES: LazyLock<Vec<(u8, &'static Choice)>> = LazyLock::new(|| {
@@ -60,23 +62,81 @@ fn offers(query: &str) -> Vec<(u8, &'static str)> {
     found.into_iter().map(|&(usage, c)| (usage, c.label)).collect()
 }
 
+/// How each event's row still differs from its place at rest, in the events' order.
+#[derive(Default)]
+pub struct Rows {
+    of: Option<usize>,
+    rows: Vec<Sliding>,
+}
+
+struct Sliding {
+    /// Rows it still is below its place.
+    off: Animation<f32>,
+    /// Just added: 1, fading to 0.
+    fresh: Animation<f32>,
+}
+
+impl Sliding {
+    fn at_rest() -> Sliding {
+        Sliding { off: settling(0.0), fresh: settling(0.0) }
+    }
+
+    /// Its place moved `by` rows: it is still drawn where it was, and slides from there.
+    fn moved(&mut self, by: f32, now: Instant) {
+        self.off = settling(self.off.interpolate_with(|v| v, now) - by).go(0.0, now);
+    }
+}
+
+impl Rows {
+    /// Follows the open macro: events added at its end light up; another macro starts at rest.
+    pub fn follow(&mut self, open: Option<usize>, len: usize, now: Instant) {
+        if self.of != open {
+            (self.of, self.rows) = (open, (0..len).map(|_| Sliding::at_rest()).collect());
+        }
+        self.rows.truncate(len);
+        while self.rows.len() < len {
+            self.rows.push(Sliding { fresh: flash(now), ..Sliding::at_rest() });
+        }
+    }
+
+    pub fn dragged(&mut self, from: usize, to: usize, now: Instant) {
+        let row = self.rows.remove(from);
+        self.rows.insert(to, row);
+        self.rows[to].moved(to as f32 - from as f32, now);
+        let (passed, by) = if from < to { (from..to, -1.0) } else { (to + 1..from + 1, 1.0) };
+        for r in &mut self.rows[passed] {
+            r.moved(by, now);
+        }
+    }
+
+    pub fn removed(&mut self, k: usize, now: Instant) {
+        self.rows.remove(k);
+        for r in &mut self.rows[k..] {
+            r.moved(-1.0, now);
+        }
+    }
+
+    /// How many rows below its place event `k` is, and how fresh it is.
+    fn at(&self, k: usize, now: Instant) -> (f32, f32) {
+        self.rows.get(k).map_or((0.0, 0.0), |r| (r.off.interpolate_with(|v| v, now), r.fresh.interpolate_with(|v| v, now)))
+    }
+
+    pub fn moving(&self, now: Instant) -> bool {
+        self.rows.iter().any(|r| r.off.is_animating(now) || r.fresh.is_animating(now))
+    }
+}
+
 /// The + popup: which key to add, and whether it goes down or up.
+#[derive(Clone, Default)]
 pub struct Adder {
     pub query: String,
     /// The chosen row in the keys found.
     pub at: usize,
     /// The way the user picked for the next event; None lets the macro decide.
     pub way: Option<bool>,
-    /// Growing out of the +.
-    pub open: Animation<bool>,
 }
 
 impl Adder {
-    pub fn new(now: Instant) -> Adder {
-        let open = Animation::new(false).duration(Duration::from_millis(160)).easing(Easing::EaseOutCubic).go(true, now);
-        Adder { query: String::new(), at: 0, way: None, open }
-    }
-
     pub fn key(&self) -> Option<u8> {
         offers(&self.query).get(self.at).map(|o| o.0)
     }
@@ -109,34 +169,23 @@ fn key_name(usage: u8) -> String {
     label(a, &[])
 }
 
-/// A number field showing what's being typed, even while it isn't a valid number yet.
-fn number<'a>(app: &App, id: usize, value: impl ToString, on: impl Fn(String) -> Message + 'a) -> Element<'a, Message> {
+/// A number field `tall` pixels high, showing what's being typed even while it isn't a valid number yet.
+fn number<'a>(app: &App, id: usize, tall: f32, value: impl ToString, on: impl Fn(String) -> Message + 'a) -> Element<'a, Message> {
     let shown = match &app.draft {
         Some((f, s)) if *f == id => s.clone(),
         _ => value.to_string(),
     };
-    text_input("", &shown).on_input(on).size(13.5).padding([5, 8]).width(56).align_x(Alignment::End).style(field).into()
+    field(text_input("", &shown).on_input(on).padding([(tall - 20.0) / 2.0, 8.0]).width(56).align_x(Alignment::End), 14)
 }
 
-/// The same field, greyed out, so rows keep their height when a pause can't be edited.
+/// The field in a row, greyed out, so rows keep their height when a pause can't be edited.
 fn fixed<'a>(value: impl ToString) -> Element<'a, Message> {
-    text_input("", &value.to_string()).size(13.5).padding([5, 8]).width(56).align_x(Alignment::End).style(field_off).into()
+    field_off(text_input("", &value.to_string()).padding([4, 8]).width(56).align_x(Alignment::End), 14)
 }
 
 /// What the page shows when no macro is open.
 fn empty<'a>(title: &'a str, what: &'a str, new: &'a str) -> Element<'a, Message> {
-    container(
-        column![
-            text(title).size(20).font(SEMIBOLD),
-            prose(what),
-            space().height(4),
-            button(text(new).size(14).font(SEMIBOLD)).style(primary).padding([8, 18]).on_press(Message::MacroAdd),
-        ]
-        .spacing(8)
-        .align_x(Alignment::Center),
-    )
-    .center(Fill)
-    .into()
+    container(column![t(title, 20).font(SEMIBOLD), prose(what), space().height(8), big(new, primary).press(Message::MacroAdd)].spacing(8).align_x(Alignment::Center)).center(Fill).into()
 }
 
 pub fn center(app: &App) -> Element<'_, Message> {
@@ -151,126 +200,113 @@ pub fn center(app: &App) -> Element<'_, Message> {
     let editing = !app.recording;
     // Text fields are swapped for plain text while recording, so typed keys can't land in them.
     let name: Element<Message> = if editing {
-        text_input("Name", &m.name).on_input(Message::MacroRename).size(18).font(SEMIBOLD).padding([6, 10]).width(280).style(field).into()
+        field(text_input("Name", &m.name).on_input(Message::MacroRename).font(SEMIBOLD).padding([4, 12]).width(280), 16)
     } else {
-        container(text(&m.name).size(18).font(SEMIBOLD)).padding([7, 11]).into()
+        container(t(&m.name, 16).font(SEMIBOLD)).padding([4, 12]).into()
     };
-    let record = if app.recording {
-        button(text("Stop").size(14).font(SEMIBOLD).center().width(Fill)).style(danger)
-    } else {
-        button(text(if m.events.is_empty() { "Record" } else { "Record again" }).size(14).font(SEMIBOLD).center().width(Fill)).style(primary)
-    }
-    .width(124)
-    .padding([8, 0])
-    .on_press(Message::Record);
+    let word = if app.recording { "Stop" } else if m.events.is_empty() { "Record" } else { "Record again" };
+    let record = big(word, recording).wide(128.0).side(0.0).on(app.recording).press(Message::Record);
 
     let stuck = unreleased(&m.events);
     let rows = m.events.iter().enumerate().map(|(k, e)| {
         let delay = match m.even {
             Some(ms) => fixed(ms),
-            None if editing => number(app, k, e.delay_ms, move |s| Message::EventDelay(k, s)),
+            None if editing => number(app, k, 28.0, e.delay_ms, move |s| Message::EventDelay(k, s)),
             None => fixed(e.delay_ms),
         };
-        let mut handle = mouse_area(container(grip()).padding([10, 6]));
+        let mut handle = mouse_area(container(grip()).padding([10, 8]));
         if editing {
             handle = handle.on_press(Message::DragStart(k)).interaction(mouse::Interaction::Grab);
         }
         // Amber marks a key that goes down and never comes up again.
         let way = if stuck.contains(&k) { AMBER } else if e.down { SIGNAL } else { MUTED };
         let line = row![
-            handle,
-            text(if e.down { "Key down" } else { "Key up" }).size(13.5).color(way).width(72),
-            text(key_name(e.usage)).size(14).font(MEDIUM).width(Fill),
-            text("Delay time").size(13).color(MUTED),
+            level(handle),
+            t(if e.down { "Key down" } else { "Key up" }, 14).color(way).width(72),
+            t(key_name(e.usage), 14).font(MEDIUM).width(Fill),
+            quiet("Delay time"),
             delay,
-            text("ms").size(13).color(MUTED),
-            button(text("×").size(19).line_height(1.0).center()).style(remove).padding(Padding { bottom: 2.0, ..Padding::ZERO }).width(28).height(28).on_press_maybe(editing.then_some(Message::EventDelete(k))),
+            quiet("ms"),
+            level(mark(true, 28.0, remove).press(editing.then_some(Message::EventDelete(k)))),
         ]
-        .spacing(10)
+        .spacing(8)
         .align_y(Alignment::Center)
-        .height(ROW)
-        .padding([0, 10]);
-        let lifted = app.drag == Some(k);
-        let mut area = mouse_area(container(line).style(move |t| if lifted { fill(SEG_ON)(t) } else { container::Style::default() })).on_enter(Message::DragOver(k));
+        .height(EVENT)
+        .padding([0, 8]);
+        let (off, fresh) = app.rows.at(k, app.now);
+        let held = app.drag == Some(k);
+        let mut area = mouse_area(container(line).style(move |theme| if held { lifted(theme) } else { pill(iced::Color { a: HERE.a * fresh, ..HERE }, 6.0) })).on_enter(Message::DragOver(k));
         if app.drag.is_some() {
             area = area.interaction(mouse::Interaction::Grabbing);
         }
-        area.into()
+        wrap(area).placed(Vector::new(0.0, (off * EVENT).round()), 1.0, 0.5).lifted(held).into()
     });
     let events: Element<Message> = if m.events.is_empty() {
         let why = if app.recording { "Press the keys you want the macro to type." } else { "Press Record and type the keys, or add them one at a time with +." };
-        container(prose(why)).center(Fill).into()
+        appear(why, container(prose(why)).center(Fill), PANEL).into()
     } else {
-        scroll(column(rows)).id(EVENTS).height(Fill).into()
+        // The lane on the right is balanced by the grip's own space on the left.
+        container(scroll(EVENTS, column(rows))).padding(Padding { left: 8.0, ..Padding::ZERO }).into()
     };
     let room = editing && m.events.len() < MAX_EVENTS;
-    let count = format!("{} of {MAX_EVENTS} key events", m.events.len());
     let foot = row![
-        text(count).size(13).color(MUTED).width(Fill),
-        button(text("+").size(24).line_height(1.0).center()).style(round).padding(Padding { bottom: 3.0, ..Padding::ZERO }).width(34).height(34).on_press_maybe(room.then_some(Message::AdderOpen)),
         space().width(Fill),
+        mark(false, CONTROL, round).press(room.then_some(Message::AdderOpen)),
+        container(t(format!("{} of {MAX_EVENTS} key events", m.events.len()), 13).color(MUTED)).align_right(Fill),
     ]
     .height(FOOT)
     .padding([0, 16])
     .align_y(Alignment::Center);
 
-    let mut delays = row![
-        text("Key delay").size(13.5).color(MUTED),
-        segments([("Manual", editing.then_some(Message::MacroEven(None))), ("Auto-Sync", editing.then(|| Message::MacroEven(Some(m.even.unwrap_or(10)))))], app.thumb(Thumb::Delay), 92.0),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
+    let ways = [("Manual", editing.then_some(Message::MacroEven(None))), ("Auto-Sync", editing.then(|| Message::MacroEven(Some(m.even.unwrap_or(10)))))];
+    let mut delays = row![quiet("Key delay"), segments(ways, usize::from(m.even.is_some()), app.thumb(Thumb::Delay), 88.0)].spacing(12).height(CONTROL).align_y(Alignment::Center);
     if let Some(ms) = m.even {
-        delays = delays.push(number(app, EVEN_FIELD, ms, Message::MacroEvenMs)).push(text("ms").size(13).color(MUTED));
+        delays = delays.push(appear("even", row![number(app, EVEN_FIELD, CONTROL, ms, Message::MacroEvenMs), quiet("ms")].spacing(8).align_y(Alignment::Center), DESK));
     }
     let page = container(
         column![
             row![name, space().width(Fill), record].align_y(Alignment::Center),
             delays,
-            container(column![container(events).height(Fill).padding([6, 0]), super::hrule(), foot]).style(card).width(Fill).height(Fill),
+            container(column![container(events).height(Fill).padding([8, 0]), super::hrule(), foot]).padding(1).style(card).width(Fill).height(Fill),
         ]
-        .spacing(14)
+        .spacing(16)
         .max_width(720),
     )
     .center_x(Fill);
     // Always two layers, so opening the popup doesn't rebuild the page under it.
-    let above: Element<Message> = match &app.adder {
-        Some(a) => adder(app, a, m),
+    let above: Element<Message> = match app.adder_over.view(app.now) {
+        Some((a, open)) => adder(app, a, m, open),
         None => space().into(),
     };
     stack![page, above].into()
 }
 
 /// The key picker over the +: type to find a key, Enter adds it.
-fn adder<'a>(app: &'a App, a: &'a Adder, m: &'a Macro) -> Element<'a, Message> {
+fn adder<'a>(app: &'a App, a: &'a Adder, m: &'a Macro, open: f32) -> Element<'a, Message> {
     let found = offers(&a.query);
     let list: Element<Message> = if found.is_empty() {
-        container(prose("No key by that name.")).padding([6, 10]).into()
+        container(prose("No key by that name.")).padding([6, 8]).into()
     } else {
-        let rows = found.iter().enumerate().map(|(i, &(_, name))| {
-            let here = i == a.at;
-            button(text(name).size(14).height(Fill).align_y(Alignment::Center)).width(Fill).height(OFFER).padding([0, 10]).style(move |_, status| list_row(here)(status)).on_press(Message::AdderChoose(i)).into()
-        });
-        scroll(column(rows)).id(OFFERS).height(Fill).into()
+        let rows = found.iter().enumerate().map(|(i, &(_, name))| act(t(name, 14), list_row).wide(Fill).tall(OFFER).side(8.0).row().on(i == a.at).press(Message::AdderChoose(i)).into());
+        scroll(OFFERS, column(rows))
     };
     let room = m.events.len() < MAX_EVENTS;
+    let down = a.down(&m.events);
     let body = column![
-        text_input("Type a key, e.g. A or Shift", &a.query).id(SEARCH).on_input(Message::AdderSearch).on_submit(Message::AddEvent).size(14).padding([7, 10]).style(field),
+        field(text_input("Type a key, e.g. A or Shift", &a.query).id(SEARCH).on_input(Message::AdderSearch).on_submit(Message::AddEvent).padding([6, 8]), 14),
         container(list).height(OFFER * OFFERS_SHOWN as f32),
         row![
-            segments([("Key down", Some(Message::AdderWay(true))), ("Key up", Some(Message::AdderWay(false)))], app.thumb(Thumb::Way), 82.0),
-            button(text("Add").size(14).font(SEMIBOLD).center().width(Fill)).style(primary).width(Fill).padding([8, 0]).on_press_maybe((room && !found.is_empty()).then_some(Message::AddEvent)),
+            segments([("Key down", Some(Message::AdderWay(true))), ("Key up", Some(Message::AdderWay(false)))], usize::from(!down), app.thumb(Thumb::Way), 84.0),
+            big("Add", primary).wide(98.0).side(0.0).press((room && !found.is_empty()).then_some(Message::AddEvent)),
         ]
-        .spacing(10)
-        .align_y(Alignment::Center),
+        .spacing(8),
     ]
-    .spacing(10);
-    let open = a.open.interpolate(0.0, 1.0, app.now);
-    let scale = 0.92 + 0.08 * open;
-    // It grows out of the +, so its bottom edge stays put while it does.
-    let popup = float(opaque(container(body).width(300).padding(12).style(raised))).scale(scale).translate(move |b, _| Vector::new(0.0, (1.0 - scale) * b.height / 2.0 + (1.0 - open) * 10.0));
-    let place = container(popup).center_x(Fill).align_bottom(Fill).padding(Padding { bottom: FOOT + 4.0, ..Padding::ZERO });
-    mouse_area(place).on_press(Message::AdderClose).into()
+    .spacing(12)
+    .width(280);
+    // It grows out of the + under it.
+    let card = popup(opaque(body), 12.0, raised, RAISED, open, 1.0);
+    let place = container(opaque(card)).center_x(Fill).align_bottom(Fill).padding(Padding { bottom: FOOT + 4.0, ..Padding::ZERO });
+    wrap(mouse_area(place).on_press(Message::AdderClose)).inert(app.adder.is_none()).into()
 }
 
 pub fn panel(app: &App) -> Element<'_, Message> {
@@ -278,42 +314,38 @@ pub fn panel(app: &App) -> Element<'_, Message> {
     let free = !app.recording;
     let read = app.keys_ready();
     let rows = column(app.state.macros.iter().enumerate().map(|(i, m)| {
-        button(row![text(&m.name).size(14).width(Fill), text(m.events.len()).size(13).color(MUTED)].height(Fill).align_y(Alignment::Center))
-            .style(move |_, status| list_row(sel == Some(i))(status))
-            .width(Fill)
-            .height(ROW)
-            .padding([0, 10])
-            .on_press_maybe(free.then_some(Message::MacroSelect(i)))
+        act(row![t(&m.name, 14).width(Fill), quiet(m.events.len().to_string())].align_y(Alignment::Center), list_row)
+            .wide(Fill)
+            .tall(ROW)
+            .side(8.0)
+            .row()
+            .on(sel == Some(i))
+            .press(free.then_some(Message::MacroSelect(i)))
             .into()
     }));
     // Always five rows tall. The bar beside it is grey until there is something to scroll.
-    let list: Element<Message> = if app.state.macros.len() <= SHOWN {
-        row![container(rows).width(Fill), idle_lane()].spacing(4).into()
-    } else {
-        scroll(rows).id(LIST).height(Fill).into()
-    };
+    let list: Element<Message> = if app.state.macros.len() <= SHOWN { row![container(rows).width(Fill), idle_lane()].into() } else { scroll(LIST, rows) };
     let mut body = column![
-        text("Macros").size(13).color(MUTED),
-        container(list).height(ROW * SHOWN as f32),
+        column![caption("Macros"), container(list).height(ROW * SHOWN as f32)].spacing(8),
         row![
-            button(text("Add macro").size(13.5).font(SEMIBOLD)).style(plain).padding([7, 14]).on_press_maybe((free && app.state.macros.len() < 100).then_some(Message::MacroAdd)),
-            button(text("Delete macro").size(13.5).font(SEMIBOLD)).style(danger).padding([7, 14]).on_press_maybe((free && read && sel.is_some()).then_some(Message::AskDeleteMacro)),
+            small("Add macro", plain).press((free && app.state.macros.len() < 100).then_some(Message::MacroAdd)),
+            small("Delete macro", danger).press((free && read && sel.is_some()).then_some(Message::AskDeleteMacro)),
         ]
         .spacing(8),
     ]
-    .spacing(10);
+    .spacing(12);
     if let Some(i) = sel {
         let m = &app.state.macros[i];
-        let modes = column(MODES.iter().enumerate().map(|(v, name)| radio(*name, v as u8, Some(m.mode), Message::MacroMode).size(16).text_size(14).spacing(10).into())).spacing(11);
-        body = body.push(space().height(4)).push(column![text("When its key is pressed").size(13).color(MUTED), modes].spacing(10));
+        let modes = column(MODES.iter().enumerate().map(|(v, name)| option(name, m.mode == v as u8, Message::MacroMode(v as u8))));
+        body = body.push(space().height(0)).push(appear("modes", group("When its key is pressed", modes), BAR));
         if m.mode == 1 {
-            body = body.push(row![text("Play it").size(14), number(app, COUNT_FIELD, m.count, Message::MacroCount), text("times").size(14)].spacing(8).align_y(Alignment::Center));
+            body = body.push(appear("count", row![t("Play it", 14), number(app, COUNT_FIELD, CONTROL, m.count, Message::MacroCount), t("times", 14)].spacing(8).align_y(Alignment::Center), BAR));
         }
         if !read {
             body = body.push(prose("Connect the keyboard to delete a macro: keys point at macros by their place in this list."));
         }
     }
-    scroll(body).height(Fill).into()
+    scroll("macros-panel", body)
 }
 
 #[derive(Debug, PartialEq)]
@@ -473,8 +505,7 @@ mod tests {
     #[test]
     fn the_adder_suggests_letting_go_of_a_held_key() {
         let ev = |usage, down| MacroEvent { usage, down, delay_ms: 10 };
-        let mut a = Adder::new(Instant::now());
-        a.query = "a".into();
+        let mut a = Adder { query: "a".into(), ..Default::default() };
         assert!(a.down(&[]));
         assert!(!a.down(&[ev(4, true)]));
         assert!(a.down(&[ev(4, true), ev(4, false)]));
@@ -486,7 +517,7 @@ mod tests {
 
     #[test]
     fn arrows_stay_inside_the_keys_found() {
-        let mut a = Adder::new(Instant::now());
+        let mut a = Adder::default();
         a.step(-1);
         assert_eq!(a.at, 0);
         a.query = "shift".into();
@@ -506,6 +537,34 @@ mod tests {
         assert_eq!(stuck_warning(&m), None);
         m.events.pop();
         assert!(stuck_warning(&m).unwrap().contains("leaves A held down"));
+    }
+
+    #[test]
+    fn rows_slide_to_their_new_places() {
+        let now = Instant::now();
+        let mut r = Rows::default();
+        r.follow(Some(0), 4, now);
+        assert!(!r.moving(now), "opening a macro moves nothing");
+        r.dragged(0, 2, now);
+        // Each is still drawn where it was.
+        assert_eq!([0, 1, 2, 3].map(|k| r.at(k, now).0), [1.0, 1.0, -2.0, 0.0]);
+        assert!(!r.moving(now + ms(200)));
+        r.dragged(2, 0, now + ms(200));
+        assert_eq!([0, 1, 2, 3].map(|k| r.at(k, now + ms(200)).0), [2.0, -1.0, -1.0, 0.0]);
+        r.removed(1, now + ms(400));
+        assert_eq!([0, 1, 2].map(|k| r.at(k, now + ms(400)).0), [0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn a_new_event_lights_up_and_an_opened_macro_does_not() {
+        let now = Instant::now();
+        let mut r = Rows::default();
+        r.follow(Some(0), 2, now);
+        r.follow(Some(0), 3, now);
+        assert_eq!([0, 1, 2].map(|k| r.at(k, now).1), [0.0, 0.0, 1.0]);
+        assert_eq!(r.at(2, now + ms(301)).1, 0.0);
+        r.follow(Some(1), 5, now);
+        assert!((0..5).all(|k| r.at(k, now).1 == 0.0));
     }
 
     #[test]

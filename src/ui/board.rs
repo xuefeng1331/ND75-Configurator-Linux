@@ -1,9 +1,13 @@
 //! The keyboard drawing: case, two-tone caps, legends, selection ring, unsaved-change dots.
 
+use std::rc::Rc;
+use std::time::Instant;
+
 use iced::widget::canvas::{self, Frame, Path, Stroke, gradient::Linear};
-use iced::{Color, Event, Point, Rectangle, Renderer, Size, Theme, keyboard, mouse};
+use iced::{Animation, Color, Event, Point, Rectangle, Renderer, Size, Theme, keyboard, mouse, window};
 
 use super::Message;
+use super::motion::{quick, settling};
 use super::color::{dim, mix, shade};
 use super::style::*;
 use crate::proto::codes::label;
@@ -14,23 +18,67 @@ use crate::proto::{Action, KEYS, Layer, LayerId, PhysKey};
 const PLATE: Size = Size::new(16.0, 6.25);
 const RIM: f32 = 0.32;
 
+/// The case border in whole pixels, so every cap's edge falls on one.
+fn rim(u: f32) -> f32 {
+    (RIM * u).round()
+}
+
 /// The drawing's size for a key unit of `u` pixels.
 pub fn size_for(u: f32) -> Size {
-    Size::new((PLATE.width + 2.0 * RIM) * u, (PLATE.height + 2.0 * RIM) * u)
+    Size::new((PLATE.width * u).round() + 2.0 * rim(u), (PLATE.height * u).round() + 2.0 * rim(u))
 }
 
-/// The biggest key unit that fits `space`.
+/// The biggest key unit that fits `space`, in steps that keep caps of one kind the same size.
 pub fn unit_for(space: Size) -> f32 {
-    (space.width / (PLATE.width + 2.0 * RIM)).min(space.height / (PLATE.height + 2.0 * RIM))
+    let mut u = ((space.width / PLATE.width).min(space.height / PLATE.height) / 2.0).floor() * 2.0;
+    while u > 2.0 && (size_for(u).width > space.width || size_for(u).height > space.height) {
+        u -= 2.0;
+    }
+    u.max(2.0)
 }
 
-pub struct Board<'a> {
+/// One layer as the board shows it.
+#[derive(Clone, Copy)]
+pub struct Side<'a> {
     pub layer: &'a Layer,
     pub id: LayerId,
     /// What the keyboard holds; keys that differ get an amber dot.
     pub baseline: &'a Layer,
+}
+
+pub struct Board<'a> {
+    pub side: Side<'a>,
+    /// The layer it is fading from, and how much of that still shows.
+    pub leaving: Option<(Side<'a>, f32)>,
     pub selected: &'a [usize],
-    pub macro_names: Vec<String>,
+    pub macro_names: Rc<[String]>,
+    /// How far the caps have come up out of the blank board.
+    pub wake: f32,
+    /// The key unit, in pixels.
+    pub u: f32,
+}
+
+/// How far along one key's states are.
+struct KeyFeel {
+    hover: Animation<bool>,
+    down: Animation<bool>,
+    picked: Animation<bool>,
+    changed: Animation<bool>,
+}
+
+pub struct Feel {
+    mods: keyboard::Modifiers,
+    keys: Vec<KeyFeel>,
+    over: Option<usize>,
+    down: Option<usize>,
+    now: Instant,
+}
+
+impl Default for Feel {
+    fn default() -> Self {
+        let key = || KeyFeel { hover: quick(false), down: quick(false), picked: settling(false), changed: settling(false) };
+        Feel { mods: Default::default(), keys: KEYS.iter().map(|_| key()).collect(), over: None, down: None, now: Instant::now() }
+    }
 }
 
 /// Black caps on the Jet Black ND75: everything but letters, numbers, punctuation, space, F1–F4 and F9–F12.
@@ -39,7 +87,7 @@ fn dark(k: &PhysKey) -> bool {
 }
 
 fn cap_rect(k: &PhysKey, u: f32) -> Rectangle {
-    Rectangle::new(Point::new((RIM + k.x) * u + 2.0, (RIM + k.y) * u + 2.0), Size::new(k.w * u - 4.0, u - 4.0))
+    Rectangle::new(Point::new(rim(u) + (k.x * u).round() + 2.0, rim(u) + (k.y * u).round() + 2.0), Size::new((k.w * u).round() - 4.0, u - 4.0))
 }
 
 /// The black case, its lit edge and the little screen.
@@ -48,12 +96,12 @@ fn draw_case(f: &mut Frame, u: f32) {
     let shell = Path::rounded_rectangle(Point::new(0.5, 0.5), Size::new(case.width - 1.0, case.height - 1.0), (RIM * u).into());
     f.fill(&shell, Linear::new(Point::ORIGIN, Point::new(0.0, case.height)).add_stop(0.0, shade(CASE, 0.025)).add_stop(1.0, shade(CASE, -0.01)));
     // The well the switches sit in.
-    let well = 0.11;
-    let plate = Path::rounded_rectangle(Point::new((RIM - well) * u, (RIM - well) * u), Size::new((PLATE.width + 2.0 * well) * u, (PLATE.height + 2.0 * well) * u), (0.14 * u).into());
+    let edge = rim(u) - (0.11 * u).round();
+    let plate = Path::rounded_rectangle(Point::new(edge, edge), Size::new(case.width - 2.0 * edge, case.height - 2.0 * edge), (0.14 * u).into());
     f.fill(&plate, shade(CASE, -0.06));
     // The anodised edge catches a little light, so the black case still reads on the dark window.
     f.stroke(&shell, Stroke::default().with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.10)).with_width(1.0));
-    let screen = Path::rounded_rectangle(Point::new((RIM + 15.08) * u, (RIM + 3.5) * u), Size::new(0.84 * u, 1.5 * u), (0.08 * u).into());
+    let screen = Path::rounded_rectangle(Point::new(rim(u) + (15.0 * u).round() + 2.5, rim(u) + (3.5 * u).round() + 0.5), Size::new(u - 5.0, (1.5 * u).round() - 1.0), (0.08 * u).into());
     f.fill(&screen, BEZEL);
     f.stroke(&screen, Stroke::default().with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.06)).with_width(1.0));
 }
@@ -74,23 +122,25 @@ const CORNER: f32 = 0.09;
 /// `side` and `top` are the colours of those two parts, so light can catch them differently.
 fn draw_cap(f: &mut Frame, r: Rectangle, u: f32, side: Color, top: Color) {
     let corner = (CORNER * u).into();
-    f.fill(&Path::rounded_rectangle(Point::new(r.x, r.y + 0.03 * u), r.size(), corner), Color::from_rgba(0.0, 0.0, 0.0, 0.35));
+    f.fill(&Path::rounded_rectangle(Point::new(r.x, r.y + 1.0), r.size(), corner), Color::from_rgba(0.0, 0.0, 0.0, 0.35));
     let down = |from: f32, to: f32| Linear::new(Point::new(0.0, from), Point::new(0.0, to));
     f.fill(&Path::rounded_rectangle(r.position(), r.size(), corner), down(r.y, r.y + r.height).add_stop(0.0, dim(side, 0.93)).add_stop(1.0, dim(side, 0.78)));
-    let face = Rectangle::new(Point::new(r.x + 0.085 * u, r.y + 0.045 * u), Size::new(r.width - 0.17 * u, r.height - 0.19 * u));
-    let path = Path::rounded_rectangle(face.position(), face.size(), (0.075 * u).into());
-    f.fill(&path, down(face.y, face.y + face.height).add_stop(0.0, shade(top, -0.02)).add_stop(1.0, shade(top, 0.012)));
-    f.stroke(&path, Stroke::default().with_color(Color { a: 0.55, ..shade(top, 0.06) }).with_width(1.0));
+    let (side, top_edge, foot) = ((0.085 * u).round(), (0.045 * u).round(), (0.145 * u).round());
+    let face = Rectangle::new(Point::new(r.x + side, r.y + top_edge), Size::new(r.width - 2.0 * side, r.height - top_edge - foot));
+    f.fill(&Path::rounded_rectangle(face.position(), face.size(), (0.075 * u).into()), down(face.y, face.y + face.height).add_stop(0.0, shade(top, -0.02)).add_stop(1.0, shade(top, 0.012)));
+    // Along the inside of the edge, so the line fills one row of pixels.
+    let edge = Path::rounded_rectangle(Point::new(face.x + 0.5, face.y + 0.5), Size::new(face.width - 1.0, face.height - 1.0), (0.075 * u - 0.5).into());
+    f.stroke(&edge, Stroke::default().with_color(Color { a: 0.55, ..shade(top, 0.06) }).with_width(1.0));
 }
 
 /// A legend in the cap's top left corner.
 fn draw_legend(f: &mut Frame, r: Rectangle, u: f32, content: String, color: Color) {
     f.fill_text(canvas::Text {
         content,
-        position: Point::new(r.x + 0.17 * u, r.y + 0.12 * u),
-        max_width: r.width - 0.3 * u,
+        position: Point::new(r.x + (0.17 * u).round(), r.y + (0.12 * u).round()),
+        max_width: r.width - 0.2 * u,
         color,
-        size: (0.225 * u).into(),
+        size: (0.25 * u).round().into(),
         line_height: iced::widget::text::LineHeight::Relative(1.1),
         font: CAP_FONT,
         ..Default::default()
@@ -100,15 +150,18 @@ fn draw_legend(f: &mut Frame, r: Rectangle, u: f32, content: String, color: Colo
 impl Board<'_> {
     fn key_at(&self, bounds: Rectangle, cursor: mouse::Cursor) -> Option<usize> {
         let p = cursor.position_in(bounds)?;
-        let u = unit_for(bounds.size());
-        KEYS.iter().position(|k| k.changeable() && cap_rect(k, u).contains(p))
+        KEYS.iter().position(|k| k.changeable() && cap_rect(k, self.u).contains(p))
     }
 
     /// What a key's legend says now, and whether that differs from what's printed on it.
     pub fn legend(&self, k: &PhysKey) -> (String, bool) {
-        let a = self.layer.0[k.index()];
+        self.legend_on(self.side, k)
+    }
+
+    fn legend_on(&self, side: Side, k: &PhysKey) -> (String, bool) {
+        let a = side.layer.0[k.index()];
         if a == Action::Default || a == k.default {
-            let printed = if self.id == LayerId::Fn { k.fn_legend } else { k.legend };
+            let printed = if side.id == LayerId::Fn { k.fn_legend } else { k.legend };
             (printed.to_string(), false)
         } else if let Action::Macro { index, .. } = a
             && let Some(name) = self.macro_names.get(index as usize)
@@ -119,69 +172,102 @@ impl Board<'_> {
             (label(a, &self.macro_names), true)
         }
     }
+
+    fn changed(&self, k: &PhysKey) -> bool {
+        self.side.layer.0[k.index()] != self.side.baseline.0[k.index()]
+    }
 }
 
 impl canvas::Program<Message> for Board<'_> {
-    type State = keyboard::Modifiers;
+    type State = Feel;
 
-    fn update(&self, mods: &mut keyboard::Modifiers, event: &Event, bounds: Rectangle, cursor: mouse::Cursor) -> Option<canvas::Action<Message>> {
+    fn update(&self, feel: &mut Feel, event: &Event, bounds: Rectangle, cursor: mouse::Cursor) -> Option<canvas::Action<Message>> {
+        let over = self.key_at(bounds, cursor);
+        let moved = std::mem::replace(&mut feel.over, over) != over;
         match event {
-            Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
-                *mods = *m;
-                None
-            }
+            Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => feel.mods = *m,
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                let key = self.key_at(bounds, cursor)?;
-                Some(canvas::Action::publish(Message::KeyClicked { key, add: mods.shift() }).and_capture())
+                feel.down = over;
+                return Some(canvas::Action::publish(Message::KeyClicked { key: over?, add: feel.mods.shift() }).and_capture());
             }
-            _ => None,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if feel.down.take().is_some() => return Some(canvas::Action::request_redraw()),
+            Event::Window(window::Event::RedrawRequested(now)) => {
+                feel.now = *now;
+                let mut moving = false;
+                for (i, (key, k)) in feel.keys.iter_mut().zip(KEYS.iter()).enumerate() {
+                    for (a, to) in [(&mut key.hover, over == Some(i)), (&mut key.down, feel.down == Some(i)), (&mut key.picked, self.selected.contains(&i)), (&mut key.changed, self.changed(k))] {
+                        a.go_mut(to, *now);
+                        moving |= a.is_animating(*now);
+                    }
+                }
+                return moving.then(canvas::Action::request_redraw);
+            }
+            _ => {}
         }
+        moved.then(canvas::Action::request_redraw)
     }
 
-    fn draw(&self, _: &keyboard::Modifiers, renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<canvas::Geometry> {
-        let u = unit_for(bounds.size());
+    fn draw(&self, feel: &Feel, renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<canvas::Geometry> {
+        let u = self.u;
         let mut f = Frame::new(renderer, bounds.size());
         draw_case(&mut f, u);
-        for (i, k) in KEYS.iter().enumerate().filter(|(_, k)| !k.iso) {
-            let r = cap_rect(k, u);
-            if self.selected.contains(&i) {
-                let grow = 3.0;
-                let ring = Path::rounded_rectangle(Point::new(r.x - grow, r.y - grow), Size::new(r.width + 2.0 * grow, r.height + 2.0 * grow), (CORNER * u + grow).into());
-                f.stroke(&ring, Stroke::default().with_color(SIGNAL).with_width(2.0));
+        let at = |a: &Animation<bool>| a.interpolate(0.0, 1.0, feel.now);
+        let wake = self.wake;
+        for (k, key) in KEYS.iter().zip(&feel.keys).filter(|(k, _)| !k.iso) {
+            let (hover, down, picked) = (at(&key.hover), at(&key.down), at(&key.picked));
+            let still = cap_rect(k, u);
+            if picked > 0.0 {
+                // The ring opens out from under the cap.
+                let grow = 3.0 * picked;
+                let ring = Path::rounded_rectangle(Point::new(still.x - grow, still.y - grow), Size::new(still.width + 2.0 * grow, still.height + 2.0 * grow), (CORNER * u + grow).into());
+                f.stroke(&ring, Stroke::default().with_color(Color { a: picked, ..SIGNAL }).with_width(2.0));
             }
-            let cap = if dark(k) { MOD } else { CAP };
+            // A cap comes up a little to meet the pointer, and goes down under a click.
+            let r = Rectangle { y: still.y - hover * (1.0 - down) + down, ..still };
+            let plastic = if dark(k) { shade(MOD, 0.045 * hover) } else { shade(CAP, 0.025 * hover) };
+            let cap = mix(PANEL, plastic, wake);
             draw_cap(&mut f, r, u, cap, cap);
 
-            let (content, new) = self.legend(k);
-            let color = match (new, dark(k)) {
+            let ink = |new: bool| match (new, dark(k)) {
                 (true, true) => NEW_ON_MOD,
                 (true, false) => NEW_ON_CAP,
                 (false, true) => MOD_INK,
                 (false, false) => INK,
             };
-            draw_legend(&mut f, r, u, content, color);
-            if self.layer.0[k.index()] != self.baseline.0[k.index()] {
-                let dot = Path::circle(Point::new(r.x + r.width - 0.185 * u, r.y + 0.185 * u), 0.065 * u);
+            let (now, new) = self.legend(k);
+            // Only the legends that differ between the layers fade over; the rest hold still.
+            match self.leaving.map(|(side, left)| (self.legend_on(side, k), left)).filter(|(was, _)| *was != (now.clone(), new)) {
+                Some(((was, was_new), left)) => {
+                    draw_legend(&mut f, r, u, was, Color { a: left * wake, ..ink(was_new) });
+                    draw_legend(&mut f, r, u, now, Color { a: (1.0 - left) * wake, ..ink(new) });
+                }
+                None => draw_legend(&mut f, r, u, now, Color { a: wake, ..ink(new) }),
+            }
+            let changed = at(&key.changed);
+            if changed > 0.0 {
+                let dot = Path::circle(Point::new(r.x + r.width - 0.185 * u, r.y + 0.185 * u), 0.065 * u * changed);
                 f.fill(&dot, AMBER);
-                f.stroke(&dot, Stroke::default().with_color(INK).with_width(1.5));
+                f.stroke(&dot, Stroke::default().with_color(Color { a: changed, ..INK }).with_width(1.5));
             }
         }
         vec![f.into_geometry()]
     }
 
-    fn mouse_interaction(&self, _: &keyboard::Modifiers, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
+    fn mouse_interaction(&self, _: &Feel, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
         if self.key_at(bounds, cursor).is_some() { mouse::Interaction::Pointer } else { mouse::Interaction::default() }
     }
 }
 
 /// The board while its keys are being read: the shapes, with nothing on them yet.
-pub struct Blank;
+pub struct Blank {
+    pub u: f32,
+}
 
 impl canvas::Program<Message> for Blank {
     type State = ();
 
     fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<canvas::Geometry> {
-        let u = unit_for(bounds.size());
+        let u = self.u;
         let mut f = Frame::new(renderer, bounds.size());
         draw_case(&mut f, u);
         for k in KEYS.iter().filter(|k| !k.iso) {
@@ -192,9 +278,17 @@ impl canvas::Program<Message> for Blank {
     }
 }
 
+/// Whether the preview of this light moves by itself.
+pub fn moves(l: &Lighting) -> bool {
+    !matches!(l.effect, 0 | OFF) && l.brightness > 0
+}
+
 /// A rough animated preview of a lighting effect: not the firmware's exact pattern.
 pub struct Glow {
     pub light: Lighting,
+    /// The effect it is fading from, and how much of that still shows.
+    pub leaving: Option<(Lighting, f32)>,
+    pub u: f32,
     /// Seconds since the page opened.
     pub t: f32,
 }
@@ -245,14 +339,26 @@ fn light_at(l: &Lighting, i: usize, k: &PhysKey, t: f32) -> (Color, f32) {
     (color, strength * level)
 }
 
+impl Glow {
+    fn light_on(&self, i: usize, k: &PhysKey) -> (Color, f32) {
+        let (color, s) = light_at(&self.light, i, k, self.t);
+        let Some((was, left)) = self.leaving else { return (color, s) };
+        let (from, was_s) = light_at(&was, i, k, self.t);
+        let total = was_s * left + s * (1.0 - left);
+        // Each effect counts for as much light as it still gives.
+        let share = if total > 0.0 { s * (1.0 - left) / total } else { 1.0 };
+        (mix(from, color, share), total)
+    }
+}
+
 impl canvas::Program<Message> for Glow {
     type State = ();
 
     fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<canvas::Geometry> {
-        let u = unit_for(bounds.size());
+        let u = self.u;
         let mut f = Frame::new(renderer, bounds.size());
         draw_case(&mut f, u);
-        let lit: Vec<_> = KEYS.iter().enumerate().filter(|(_, k)| !k.iso).map(|(i, k)| (k, cap_rect(k, u), light_at(&self.light, i, k, self.t))).collect();
+        let lit: Vec<_> = KEYS.iter().enumerate().filter(|(_, k)| !k.iso).map(|(i, k)| (k, cap_rect(k, u), self.light_on(i, k))).collect();
         // All the light first: it lies on the plate, under every cap.
         for (_, r, (light, s)) in lit.iter().filter(|(_, _, (_, s))| *s > 0.0) {
             draw_glow(&mut f, *r, u, *light, *s);
@@ -264,5 +370,24 @@ impl canvas::Program<Message> for Glow {
             draw_legend(&mut f, r, u, k.legend.to_string(), ink);
         }
         vec![f.into_geometry()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_cap_lies_on_whole_pixels_at_any_size() {
+        for w in 300..1400 {
+            let space = Size::new(w as f32, 500.0);
+            let u = unit_for(space);
+            let size = size_for(u);
+            assert!(size.width <= space.width && size.height <= space.height, "{w}");
+            for k in KEYS.iter() {
+                let r = cap_rect(k, u);
+                assert!([r.x, r.y, r.width, r.height].iter().all(|v| v.fract() == 0.0), "{} at {u}", k.id);
+            }
+        }
     }
 }

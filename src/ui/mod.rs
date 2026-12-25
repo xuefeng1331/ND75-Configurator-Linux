@@ -6,13 +6,13 @@ mod screen;
 mod keys;
 mod lighting;
 mod macros;
+mod motion;
 mod style;
 mod toast;
 
 use std::time::{Duration, Instant};
 
-use iced::animation::Easing;
-use iced::widget::{button, canvas, center, column, container, opaque, pick_list, responsive, row, space, stack, text, text_input};
+use iced::widget::{canvas, center, column, container, opaque, pick_list, responsive, row, space, stack, text, text_input};
 use iced::{Alignment, Animation, Element, Fill, Size, Subscription, Task, clipboard, window};
 
 use crate::device::DeviceError;
@@ -20,7 +20,9 @@ use crate::proto::codes::Category;
 use crate::proto::{Action, Layer, LayerId};
 use crate::store::{self, State};
 use crate::worker::{Conn, Job, Reply, Worker};
-use board::{Blank, Board, Glow};
+use crate::proto::lighting::Lighting;
+use board::{Blank, Board, Glow, Side};
+use motion::{Over, appear, arriving, ease, popup, settling, turn, wrap};
 use style::*;
 use toast::{Kind, Toasts};
 
@@ -125,6 +127,7 @@ pub enum Message {
 }
 
 /// A question that needs a yes before something hard to undo.
+#[derive(Clone)]
 struct Dialog {
     title: String,
     body: String,
@@ -132,13 +135,15 @@ struct Dialog {
     then: Message,
 }
 
-/// The two-way switches whose thumb slides, by their place in `App::thumbs`.
+/// What slides from one choice to the next, by its place in `App::thumbs`.
 #[derive(Clone, Copy)]
 enum Thumb {
     Layer,
     Delay,
     Way,
     Direction,
+    Multicolour,
+    Page,
 }
 
 struct App {
@@ -159,7 +164,20 @@ struct App {
     toasts: Toasts,
     /// The time the window is drawn for.
     now: Instant,
-    thumbs: [Animation<f32>; 4],
+    thumbs: [Animation<f32>; 6],
+    /// The question and the key picker, drawn until they have left.
+    dialog_over: Over<Dialog>,
+    adder_over: Over<macros::Adder>,
+    /// The caps coming up out of the blank board once their layer is read.
+    awake: Animation<bool>,
+    /// The light the drawing shows, the one it fades from, and how much of that is left.
+    light: Lighting,
+    light_was: Lighting,
+    light_left: Animation<f32>,
+    /// The open macro's rows, sliding.
+    rows: macros::Rows,
+    /// The last count of unsaved changes, still shown while it fades out.
+    last_changes: usize,
     /// The first look for the keyboard is done.
     looked: bool,
     search: String,
@@ -286,7 +304,15 @@ impl App {
             config,
             toasts,
             now,
-            thumbs: std::array::from_fn(|_| Animation::new(0.0).duration(Duration::from_millis(160)).easing(Easing::EaseOutCubic)),
+            thumbs: std::array::from_fn(|_| settling(0.0)),
+            dialog_over: Over::new(),
+            adder_over: Over::new(),
+            awake: arriving(false),
+            light: Lighting::default_for(crate::proto::lighting::OFF),
+            light_was: Lighting::default_for(crate::proto::lighting::OFF),
+            light_left: settling(0.0),
+            rows: Default::default(),
+            last_changes: 0,
             looked: false,
             search: String::new(),
             category: Category::LettersNumbers,
@@ -322,16 +348,21 @@ impl App {
     fn subscription(&self) -> Subscription<Message> {
         use iced::keyboard::{Event as Key, key::Physical};
         let mut subs = vec![iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick), window::close_requests().map(|_| Message::CloseRequested)];
-        if matches!(self.page, Page::Lighting | Page::Screen) {
+        if self.ticking() {
             subs.push(iced::time::every(Duration::from_millis(33)).map(Message::Frame));
         }
-        // Every frame while something slides; now and then while messages only wait for their time.
-        if self.toasts.moving(self.now) || self.thumbs.iter().any(|t| t.is_animating(self.now)) || self.adder.as_ref().is_some_and(|a| a.open.is_animating(self.now)) {
+        // Every frame while something moves; now and then while messages only wait for their time.
+        if self.moving() {
             subs.push(window::frames().map(Message::Frame));
         } else if !self.toasts.is_empty() {
             subs.push(iced::time::every(Duration::from_millis(100)).map(Message::Frame));
         }
-        if self.adder.is_some() {
+        if self.dialog.is_some() || self.naming.is_some() {
+            subs.push(iced::event::listen_with(|e, _, _| match e {
+                iced::Event::Keyboard(Key::KeyPressed { key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape), .. }) => Some(Message::Cancel),
+                _ => None,
+            }));
+        } else if self.adder.is_some() {
             use iced::keyboard::key::Named;
             subs.push(iced::event::listen_with(|e, _, _| match e {
                 iced::Event::Keyboard(Key::KeyPressed { key: iced::keyboard::Key::Named(k), .. }) => match k {
@@ -369,17 +400,63 @@ impl App {
         self.thumbs[which as usize].interpolate_with(|at| at, self.now)
     }
 
-    /// Sends every switch's thumb to the choice that holds now; one already on its way turns round from where it is.
+    /// The preview or the picture is playing.
+    fn ticking(&self) -> bool {
+        match self.page {
+            Page::Lighting => board::moves(&self.light),
+            Page::Screen => screen::moves(self),
+            _ => false,
+        }
+    }
+
+    /// Something is on its way to its place: the window needs every frame.
+    fn moving(&self) -> bool {
+        let now = self.now;
+        self.toasts.moving(now)
+            || self.thumbs.iter().any(|t| t.is_animating(now))
+            || self.dialog_over.moving(now)
+            || self.adder_over.moving(now)
+            || self.awake.is_animating(now)
+            || self.light_left.is_animating(now)
+            || self.rows.moving(now)
+    }
+
+    /// Sends everything that moves to where it belongs now; what is on its way turns round from where it is.
     fn settle(&mut self) {
+        let now = self.now;
         let open = self.macro_at().map(|i| &self.state.macros[i]);
         let light = self.state.lighting[self.state.effect as usize];
         let direction = crate::proto::lighting::EFFECTS[light.effect as usize].directions.iter().position(|d| d.0 == light.direction);
-        let up = open.zip(self.adder.as_ref()).is_some_and(|(m, a)| !a.down(&m.events));
-        let to = [index(self.layer), usize::from(open.is_some_and(|m| m.even.is_some())), usize::from(up), direction.unwrap_or(0)];
+        // A popup on its way out keeps the switch it had.
+        let up = open.zip(self.adder.as_ref()).map(|(m, a)| usize::from(!a.down(&m.events)));
+        let to = [
+            Some(index(self.layer)),
+            Some(usize::from(open.is_some_and(|m| m.even.is_some()))),
+            up,
+            Some(direction.unwrap_or(0)),
+            Some(usize::from(light.multicolor)),
+            Some(self.page as usize),
+        ];
+        let events = open.map_or(0, |m| m.events.len());
         for (thumb, to) in self.thumbs.iter_mut().zip(to) {
-            if thumb.value() != to as f32 {
-                thumb.go_mut(to as f32, self.now);
+            if let Some(to) = to {
+                thumb.go_mut(to as f32, now);
             }
+        }
+        self.dialog_over.follow(&self.dialog, now);
+        self.adder_over.follow(&self.adder, now);
+        self.rows.follow(self.macro_at(), events, now);
+        let i = index(self.layer);
+        turn(&mut self.awake, self.edit[i].is_some() && self.keyboard[i].is_some(), now);
+        // The drawing is the same keyboard on both pages: its light comes on with the Lighting page.
+        let light = if self.page == Page::Lighting { light } else { Lighting { effect: crate::proto::lighting::OFF, ..light } };
+        if light.effect != self.light.effect {
+            self.light_was = self.light;
+            self.light_left = settling(1.0).go(0.0, now);
+        }
+        self.light = light;
+        if self.changes() > 0 {
+            self.last_changes = self.changes();
         }
     }
 
@@ -606,10 +683,14 @@ impl App {
                 self.remember();
             }
             Message::CopyCommand => return clipboard::write(udev_command()),
-            Message::Search(s) => self.search = s,
+            Message::Search(s) => {
+                self.search = s;
+                return iced::widget::operation::snap_to(keys::CHOICE_LIST, iced::widget::scrollable::RelativeOffset::START);
+            }
             Message::Category(c) => {
                 self.category = c;
                 self.search.clear();
+                return iced::widget::operation::snap_to(keys::CHOICE_LIST, iced::widget::scrollable::RelativeOffset::START);
             }
             Message::Pick(a) => {
                 if let Some(edit) = &mut self.edit[index(self.layer)] {
@@ -776,6 +857,7 @@ impl App {
                     && k < self.state.macros[i].events.len()
                 {
                     self.state.macros[i].events.remove(k);
+                    self.rows.removed(k, self.now);
                     self.draft = None;
                     self.remember();
                     self.warn_stuck();
@@ -872,6 +954,7 @@ impl App {
                     && k < self.state.macros[i].events.len()
                 {
                     macros::move_event(&mut self.state.macros[i].events, from, k);
+                    self.rows.dragged(from, k, self.now);
                     self.drag = Some(k);
                 }
             }
@@ -883,7 +966,7 @@ impl App {
             }
             Message::AdderOpen => {
                 if self.macro_at().is_some() && !self.recording {
-                    self.adder = Some(macros::Adder::new(self.now));
+                    self.adder = Some(macros::Adder::default());
                     return iced::widget::operation::focus(macros::SEARCH);
                 }
             }
@@ -1130,53 +1213,35 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let top = container(
-            row![
-                text("ND75").font(SEMIBOLD).size(15),
-                space().width(Fill),
-                self.setups(),
-                space().width(6),
-                button(text("Import").size(13.5)).style(plain).padding([7, 14]).on_press_maybe(self.keys_ready().then_some(Message::Import)),
-                button(text("Export").size(13.5)).style(plain).padding([7, 14]).on_press_maybe(self.keys_ready().then_some(Message::Export)),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        )
-        .height(46)
-        .padding([0, 16])
-        .align_y(Alignment::Center)
-        .style(fill(BAR));
+        let files = |name, on: Message| small(name, plain).press(self.keys_ready().then_some(on));
+        let top = container(row![t("ND75", 16).font(SEMIBOLD), space().width(Fill), self.setups(), files("Import", Message::Import), files("Export", Message::Export)].spacing(8).align_y(Alignment::Center))
+            .height(BAR_HEIGHT)
+            .padding(iced::Padding { left: LEFT, right: RIGHT, ..iced::Padding::ZERO })
+            .align_y(Alignment::Center)
+            .style(fill(BAR));
 
+        let away = |why, command| appear("away", self.away(why, command), DESK).into();
         let middle: Element<Message> = match &self.conn {
             Conn::Connected { .. } => row![self.center(), vrule(), self.inspector()].into(),
             // Not looked yet: show the page, not a "plug it in" that is gone a moment later.
             Conn::Missing if !self.looked => row![self.center(), vrule(), self.inspector()].into(),
-            Conn::Missing => self.away(DeviceError::NotFound, false),
-            Conn::NoPermission => self.away(DeviceError::NoPermission, true),
+            Conn::Missing => away(DeviceError::NotFound, false),
+            Conn::NoPermission => away(DeviceError::NoPermission, true),
         };
 
         let base = column![top, hrule(), row![self.rail(), vrule(), middle].height(Fill), hrule(), self.status()];
-        let dialog: Element<Message> = match &self.dialog {
+        let dialog: Element<Message> = match self.dialog_over.view(self.now) {
             None => space().into(),
-            Some(d) => {
-                let card = container(
-                    column![
-                        text(&d.title).font(SEMIBOLD).size(19),
-                        prose(&d.body).size(14),
-                        space().height(2),
-                        row![
-                            space().width(Fill),
-                            button(text("Cancel").size(13.5).font(SEMIBOLD)).style(plain).padding([8, 14]).on_press(Message::Cancel),
-                            button(text(d.yes).size(13.5).font(SEMIBOLD)).style(danger).padding([8, 14]).on_press(d.then.clone()),
-                        ]
-                        .spacing(10),
-                    ]
-                    .spacing(12),
-                )
-                .max_width(440)
-                .padding(22)
-                .style(style::dialog);
-                opaque(container(center(card)).style(fill(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.45))))
+            Some((d, open)) => {
+                let body = column![
+                    column![t(&d.title, 20).font(SEMIBOLD), prose(&d.body)].spacing(8),
+                    row![space().width(Fill), small("Cancel", plain).press(Message::Cancel), small(d.yes, danger).press(d.then.clone())].spacing(8),
+                ]
+                .spacing(24)
+                .width(392);
+                let card = popup(body, 24.0, style::dialog, PANEL, open, 0.5);
+                let shade = container(center(card)).style(fill(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.5 * open)));
+                wrap(opaque(shade)).inert(self.dialog.is_none()).into()
             }
         };
         // Always the same three layers, so a message or a question never resets the page under it.
@@ -1185,42 +1250,36 @@ impl App {
 
     /// The saved-setups list with Save as… and Delete, or the name field while saving.
     fn setups(&self) -> Element<'_, Message> {
-        let small = |label: &'static str, on: Option<Message>| button(text(label).size(13.5)).style(plain).padding([7, 14]).on_press_maybe(on);
-        match &self.naming {
+        let controls = match &self.naming {
             Some(name) => row![
-                text_input("Name this setup", name).id(SETUP_NAME).on_input(Message::SetupName).on_submit(Message::SaveSetup).size(13.5).padding([5, 10]).width(200).style(field),
-                small("Save", (!name.trim().is_empty()).then_some(Message::SaveSetup)),
-                small("Cancel", Some(Message::Cancel)),
+                field(text_input("Name this setup", name).id(SETUP_NAME).on_input(Message::SetupName).on_submit(Message::SaveSetup).padding([6, 12]).width(200), 14),
+                small("Save", primary).press((!name.trim().is_empty()).then_some(Message::SaveSetup)),
+                small("Cancel", plain).press(Message::Cancel),
             ],
             None => {
                 let names: Vec<String> = self.state.setups.iter().map(|s| s.name.clone()).collect();
                 let chosen = self.setup_sel.map(|i| self.state.setups[i].name.clone());
+                let list = pick_list(names, chosen, Message::LoadSetup).placeholder("Saved setups").text_size(14).text_line_height(iced::Pixels(20.0)).padding([6, 12]).width(200).menu_style(picker_menu);
                 row![
-                    pick_list(names, chosen, Message::LoadSetup).placeholder("Saved setups").text_size(13.5).padding([6, 10]).width(200).style(picker).menu_style(picker_menu),
-                    small("Save as…", self.keys_ready().then_some(Message::NameSetup)),
-                    small("Delete", self.setup_sel.map(|_| Message::AskDeleteSetup)),
+                    stack![ease(|feel| list.handle(pick_list::Handle::None).style(picker(feel)).into()), chevron()],
+                    small("Save as…", plain).press(self.keys_ready().then_some(Message::NameSetup)),
+                    small("Delete", plain).press(self.setup_sel.map(|_| Message::AskDeleteSetup)),
                 ]
             }
-        }
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into()
+        };
+        appear(self.naming.is_some(), controls.spacing(8).align_y(Alignment::Center), BAR).into()
     }
 
+    /// The pages, over a mark that slides to the open one.
     fn rail(&self) -> Element<'_, Message> {
-        let link = |page: Page, name: &'static str| {
-            button(text(name).font(MEDIUM).size(15)).width(Fill).padding([9, 12]).style(tab(self.page == page)).on_press(Message::Page(page))
-        };
-        column![
-            link(Page::Keys, "Keys"),
-            link(Page::Lighting, "Lighting"),
-            link(Page::Macros, "Macros"),
-            link(Page::Screen, "Screen"),
-        ]
-        .spacing(3)
-        .padding([14, 10])
-        .width(168)
-        .into()
+        const LINK: f32 = 36.0;
+        const GAP: f32 = 4.0;
+        let link = |page: Page, name: &'static str| act(t(name, 14).font(MEDIUM), tab).wide(Fill).tall(LINK).row().on(self.page == page).press(Message::Page(page));
+        let links = column![link(Page::Keys, "Keys"), link(Page::Lighting, "Lighting"), link(Page::Macros, "Macros"), link(Page::Screen, "Screen")].spacing(GAP);
+        let mark = container(space()).width(Fill).height(LINK).style(|_| pill(RAISED, 8.0));
+        let track = container(mark).padding(iced::Padding { top: (self.thumb(Thumb::Page) * (LINK + GAP)).round(), ..iced::Padding::ZERO });
+        // The names line up with the title over them.
+        container(stack![links].push_under(track)).padding([12.0, LEFT - 12.0]).width(168).into()
     }
 
     fn center(&self) -> Element<'_, Message> {
@@ -1230,66 +1289,53 @@ impl App {
             Page::Macros => macros::center(self),
             Page::Screen => screen::center(self),
         };
-        container(content).width(Fill).height(Fill).padding(24).into()
+        // Keys and Lighting show the same keyboard in the same place, so it stays put between them.
+        let which = match self.page {
+            Page::Keys | Page::Lighting => ("board", None),
+            Page::Macros => ("macros", self.macro_at()),
+            Page::Screen => ("screen", None),
+        };
+        wrap(container(content).width(Fill).height(Fill).padding(24)).shows(motion::key(which), self.page as i32, DESK).into()
     }
 
     fn keys_center(&self) -> Element<'_, Message> {
-        let i = index(self.layer);
-        let (Some(layer), Some(baseline)) = (&self.edit[i], &self.keyboard[i]) else {
+        let side = |id: LayerId| Some(Side { layer: self.edit[index(id)].as_ref()?, id, baseline: self.keyboard[index(id)].as_ref()? });
+        let Some(now) = side(self.layer) else {
             if self.reading || !self.looked {
-                return self.keys_page(|| canvas(Blank), "Reading the keyboard…");
+                return self.keys_page(|u| canvas(Blank { u }), "Reading the keyboard…");
             }
-            return center(
-                column![
-                    text("This layer couldn't be read.").color(MUTED),
-                    button(text("Read again").size(13.5)).style(plain).padding([6, 14]).on_press(Message::ReadAgain),
-                ]
-                .spacing(12)
-                .align_x(Alignment::Center),
-            )
-            .into();
+            let words = column![t("This layer couldn't be read.", 14).color(MUTED), small("Read again", plain).press(Message::ReadAgain)].spacing(16).align_x(Alignment::Center);
+            return appear("unread", center(words), DESK).into();
         };
-        let names: Vec<String> = self.state.macros.iter().map(|m| m.name.clone()).collect();
-        let (selected, id) = (&self.selected, self.layer);
-        let hint = if id == LayerId::Fn {
+        let names: std::rc::Rc<[String]> = self.state.macros.iter().map(|m| m.name.clone()).collect();
+        let selected = &self.selected;
+        // The switch's thumb also says how much of the other layer still shows.
+        let left = (self.thumb(Thumb::Layer) - index(self.layer) as f32).abs();
+        let other = if self.layer == LayerId::Main { LayerId::Fn } else { LayerId::Main };
+        let leaving = side(other).map(|s| (s, left)).filter(|_| left > 0.0);
+        let wake = self.awake.interpolate(0.0, 1.0, self.now);
+        let hint = if self.layer == LayerId::Fn {
             "Fn combinations stop working? Press Fn+Win once to put the keyboard back in its normal mode."
         } else {
             "Click a key to change what it does. Shift-click to pick several."
         };
-        self.keys_page(move || canvas(Board { layer, id, baseline, selected, macro_names: names.clone() }), hint)
+        self.keys_page(move |u| canvas(Board { side: now, leaving, selected, macro_names: names.clone(), wake, u }), hint)
     }
 
     /// The layer switch, a drawing of the board and a line of help, all in the same places whatever the drawing shows.
-    fn keys_page<'a, P: canvas::Program<Message> + 'a>(&self, board: impl Fn() -> canvas::Canvas<P, Message> + 'a, hint: &'static str) -> Element<'a, Message> {
-        let at = self.thumb(Thumb::Layer);
-        responsive(move |space| {
-            // Room left for the drawing after the layer switch, the hint and the gaps between them.
-            let size = board::size_for(board::unit_for(Size::new(space.width, (space.height - 110.0).max(60.0))));
-            center(
-                column![
-                    segments([("Main layer", Some(Message::Layer(LayerId::Main))), ("Fn layer", Some(Message::Layer(LayerId::Fn)))], at, 100.0),
-                    board().width(size.width).height(size.height),
-                    prose(hint),
-                ]
-                .spacing(18)
-                .align_x(Alignment::Center),
-            )
-            .into()
+    fn keys_page<'a, P: canvas::Program<Message> + 'a>(&self, board: impl Fn(f32) -> canvas::Canvas<P, Message> + 'a, hint: &'static str) -> Element<'a, Message> {
+        let (at, on) = (self.thumb(Thumb::Layer), index(self.layer));
+        board_page(move |u| {
+            let layers = segments([("Main layer", Some(Message::Layer(LayerId::Main))), ("Fn layer", Some(Message::Layer(LayerId::Fn)))], on, at, 104.0);
+            (appear("layers", layers, DESK).into(), board(u), appear(hint, prose(hint), DESK).into())
         })
-        .into()
     }
 
     fn lighting_center(&self) -> Element<'_, Message> {
-        let light = self.state.lighting[self.state.effect as usize];
-        let t = self.t;
-        responsive(move |space| {
-            let size = board::size_for(board::unit_for(Size::new(space.width, (space.height - 60.0).max(60.0))));
-            center(
-                canvas(Glow { light, t }).width(size.width).height(size.height),
-            )
-            .into()
-        })
-        .into()
+        let (light, t) = (self.light, self.t);
+        let left = self.light_left.interpolate_with(|v| v, self.now);
+        let leaving = (left > 0.0).then_some((self.light_was, left));
+        board_page(move |u| (space().height(CONTROL).into(), canvas(Glow { light, leaving, t, u }), space().height(HINT).into()))
     }
 
     fn inspector(&self) -> Element<'_, Message> {
@@ -1299,20 +1345,22 @@ impl App {
             Page::Macros => macros::panel(self),
             Page::Screen => screen::panel(self),
         };
+        let which = (self.page as usize, self.page == Page::Keys && self.selected.is_empty());
         // Where the whole panel scrolls, its scrollbar's lane is the right margin.
-        let right = if self.page == Page::Keys { 18.0 } else { 6.0 };
-        container(body).width(330).height(Fill).padding(iced::Padding { right, ..iced::Padding::new(18.0) }).style(fill(BAR)).into()
+        let right = if self.page == Page::Keys { RIGHT } else { 0.0 };
+        let body = container(body).width(Fill).height(Fill).padding(iced::Padding { right, ..iced::Padding::new(16.0) });
+        container(wrap(body).shows(motion::key(which), self.page as i32, BAR)).width(328).height(Fill).style(fill(BAR)).into()
     }
 
     /// Shown instead of the pages while the keyboard can't be used.
     fn away(&self, why: DeviceError, command: bool) -> Element<'_, Message> {
-        let mut body = column![text(why.to_string()).font(SEMIBOLD).size(19)].spacing(12).max_width(560);
+        let mut body = column![t(why.to_string(), 20).font(SEMIBOLD)].spacing(12).max_width(560);
         if command {
-            body = body.push(text("Run this once in a terminal. It lets your user account open the ND75 and nothing else.").size(14).color(MUTED));
-            body = body.push(container(text(udev_command()).font(iced::Font::MONOSPACE).size(12.5)).padding(12).width(Fill).style(well));
-            body = body.push(button(text("Copy command").size(13.5)).style(plain).padding([6, 14]).on_press(Message::CopyCommand));
+            body = body.push(prose("Run this once in a terminal. It lets your user account open the ND75 and nothing else."));
+            body = body.push(container(t(udev_command(), 13).font(iced::Font::MONOSPACE)).padding(12).width(Fill).style(well));
+            body = body.push(small("Copy command", plain).press(Message::CopyCommand));
         } else {
-            body = body.push(text("The app finds it by itself once it's plugged in.").size(14).color(MUTED));
+            body = body.push(prose("The app finds it by itself once it's plugged in."));
         }
         center(body).padding(24).into()
     }
@@ -1320,46 +1368,58 @@ impl App {
     /// The bottom bar: the connection on the left, unsaved changes and what to do with them on the right.
     fn status(&self) -> Element<'_, Message> {
         let n = self.changes();
-        let changes = match n {
-            0 => String::new(),
+        let changes = match self.last_changes {
             1 => "1 change not saved".into(),
             n => format!("{n} changes not saved"),
         };
-        let (color, state, version) = match &self.conn {
-            Conn::Connected { version } => (GOOD, "Connected", format!("Firmware {version}")),
+        // The dot turns green, and back, rather than jumping.
+        let (off, state, version) = match &self.conn {
+            Conn::Connected { version } => (MUTED, "Connected", format!("Firmware {version}")),
             Conn::Missing if !self.looked => (MUTED, "Looking for the keyboard…", String::new()),
             Conn::Missing => (MUTED, "Not connected", String::new()),
             Conn::NoPermission => (AMBER, "No permission", String::new()),
         };
-        let dot = container(space().width(8).height(8)).style(move |_| container::Style {
-            background: Some(color.into()),
-            border: iced::Border { radius: 4.0.into(), ..Default::default() },
-            ..Default::default()
-        });
+        let light = ease(|feel| container(space().width(8).height(8)).style(move |_| pill(blend(off, GOOD, feel.get().on), 4.0)).into()).on(self.connected());
+        let changes = ease(|feel| t(changes, 14).font(MEDIUM).style(move |_| text::Style { color: Some(iced::Color { a: feel.get().on, ..AMBER }) }).into()).on(n > 0);
+        let save = small(if self.saving { "Saving…" } else { "Save to keyboard" }, primary).wide(144.0).side(0.0).press((n > 0 && self.connected() && !self.saving).then_some(Message::Save));
         container(
             row![
-                dot,
-                text(state).size(13.5).font(MEDIUM),
-                text(version).size(13.5).color(MUTED),
+                level(light),
+                appear(state, row![t(state, 14).font(MEDIUM), quiet(version)].spacing(8), BAR),
                 space().width(Fill),
-                text(changes).size(13.5).font(MEDIUM).color(AMBER),
-                space().width(4),
-                button(text("Undo all").size(13.5).font(SEMIBOLD)).style(plain).padding([8, 14]).on_press_maybe((n > 0).then_some(Message::UndoAll)),
-                button(text(if self.saving { "Saving…" } else { "Save to keyboard" }).size(13.5).font(SEMIBOLD).center().width(Fill))
-                    .style(primary)
-                    .width(140)
-                    .padding([8, 0])
-                    .on_press_maybe((n > 0 && self.connected() && !self.saving).then_some(Message::Save)),
+                changes,
+                space().width(8),
+                small("Undo all", plain).press((n > 0).then_some(Message::UndoAll)),
+                save,
             ]
-            .spacing(10)
+            .spacing(8)
             .align_y(Alignment::Center),
         )
-        .height(STATUS_HEIGHT)
-        .padding([0, 16])
+        .height(BAR_HEIGHT)
+        .padding(iced::Padding { left: LEFT, right: RIGHT, ..iced::Padding::ZERO })
         .align_y(Alignment::Center)
         .style(fill(BAR))
         .into()
     }
+}
+
+/// The line of help under the keyboard.
+const HINT: f32 = 20.0;
+
+/// What's over the keyboard, the keyboard, and what's under it: in the same place on every page that draws it.
+/// `parts` is given the key unit that fits.
+fn board_page<'a, P: canvas::Program<Message> + 'a>(parts: impl Fn(f32) -> (Element<'a, Message>, canvas::Canvas<P, Message>, Element<'a, Message>) + 'a) -> Element<'a, Message> {
+    const GAP: f32 = 24.0;
+    responsive(move |room| {
+        let rest = CONTROL + HINT + 2.0 * GAP;
+        let u = board::unit_for(Size::new(room.width, room.height - rest));
+        let size = board::size_for(u);
+        // A spare pixel where the room left over is odd, so centring never lands on half of one.
+        let (w, h) = (size.width + (room.width - size.width).rem_euclid(2.0), size.height + (room.height - rest - size.height).rem_euclid(2.0));
+        let (over, board, under) = parts(u);
+        center(column![over, board.width(w).height(h), under].width(Fill).spacing(GAP).align_x(Alignment::Center)).into()
+    })
+    .into()
 }
 
 fn hrule<'a>() -> Element<'a, Message> {
@@ -1474,6 +1534,44 @@ mod tests {
             let _ = app.update(Message::Page(p));
             assert_eq!(app.toasts.texts(), ["The keyboard was unplugged"]);
         }
+    }
+
+    #[test]
+    fn a_question_is_gone_at_once_but_drawn_while_it_leaves() {
+        let mut app = test_app("dialog-leaves");
+        let _ = app.update(Message::AskReset);
+        assert!(app.moving() && app.dialog_over.view(app.now).is_some());
+        std::thread::sleep(Duration::from_millis(220));
+        let _ = app.update(Message::Frame(Instant::now()));
+        assert!(!app.moving(), "a question at rest needs no frames");
+        let _ = app.update(Message::Cancel);
+        assert!(app.dialog.is_none() && app.dialog_over.view(app.now).is_some());
+        std::thread::sleep(Duration::from_millis(170));
+        let _ = app.update(Message::Frame(Instant::now()));
+        assert!(app.dialog_over.view(app.now).is_none() && !app.moving());
+    }
+
+    #[test]
+    fn only_a_light_that_moves_keeps_the_window_busy() {
+        let mut app = test_app("ticking");
+        app.conn = Conn::Missing; // nothing is sent
+        let _ = app.update(Message::Page(Page::Lighting));
+        for (effect, busy) in [(10, true), (0, false), (crate::proto::lighting::OFF, false)] {
+            let l = app.state.lighting[effect as usize];
+            let _ = app.update(Message::SetLighting(l));
+            assert_eq!(app.ticking(), busy, "effect {effect}");
+        }
+        let _ = app.update(Message::Page(Page::Screen));
+        assert!(!app.ticking(), "no picture, nothing to play");
+    }
+
+    #[test]
+    fn the_unsaved_count_stays_readable_while_it_fades() {
+        let mut app = test_app("count-fades");
+        app.edit[0].as_mut().unwrap().0[1] = Action::Media(0xE2);
+        let _ = app.update(Message::Layer(LayerId::Main));
+        let _ = app.update(Message::UndoAll);
+        assert_eq!((app.changes(), app.last_changes), (0, 1));
     }
 
     #[test]

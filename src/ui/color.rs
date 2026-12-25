@@ -7,7 +7,7 @@ use super::Message;
 use crate::proto::lighting::Lighting;
 
 const STRIP: f32 = 12.0;
-const GAP: f32 = 10.0;
+const GAP: f32 = 8.0;
 
 pub struct ColorBoard {
     pub light: Lighting,
@@ -92,7 +92,8 @@ impl canvas::Program<Message> for ColorBoard {
         f.fill(&square, gradient::Linear::new(Point::ORIGIN, Point::new(sq.width, 0.0)).add_stop(0.0, Color::WHITE).add_stop(1.0, Color::TRANSPARENT));
         f.fill(&square, gradient::Linear::new(Point::ORIGIN, Point::new(0.0, sq.height)).add_stop(0.0, Color::TRANSPARENT).add_stop(1.0, Color::BLACK));
         let (_, s, v) = to_hsv(self.light.rgb);
-        let at = Point::new(s * sq.width, (1.0 - v) * sq.height);
+        // Kept whole at the edges, where half of it would be cut off.
+        let at = Point::new((s * sq.width).clamp(8.0, sq.width - 8.0), ((1.0 - v) * sq.height).clamp(8.0, sq.height - 8.0));
         f.stroke(&Path::circle(at, 7.5), Stroke::default().with_color(Color::from_rgba(0.0, 0.0, 0.0, 0.45)).with_width(1.0));
         f.stroke(&Path::circle(at, 6.0), Stroke::default().with_color(Color::WHITE).with_width(2.0));
 
@@ -103,7 +104,7 @@ impl canvas::Program<Message> for ColorBoard {
         }
         f.fill(&Path::rounded_rectangle(Point::new(0.0, top), Size::new(b.width, STRIP), (STRIP / 2.0).into()), rainbow);
         let knob = Point::new((h * b.width).clamp(STRIP / 2.0, b.width - STRIP / 2.0), top + STRIP / 2.0);
-        f.stroke(&Path::circle(knob, STRIP / 2.0 + 1.0), Stroke::default().with_color(Color::WHITE).with_width(2.0));
+        f.stroke(&Path::circle(knob, STRIP / 2.0 - 1.0), Stroke::default().with_color(Color::WHITE).with_width(2.0));
         vec![f.into_geometry()]
     }
 
@@ -140,6 +141,10 @@ fn from_oklab([l, a, b]: [f32; 3]) -> Color {
 
 /// `t` of the way from one colour to another, evenly to the eye.
 pub fn mix(from: Color, to: Color, t: f32) -> Color {
+    // Exact at both ends, so a colour at rest is the one that was asked for.
+    if t <= 0.0 || t >= 1.0 {
+        return if t <= 0.0 { from } else { to };
+    }
     let (a, b) = (oklab(from), oklab(to));
     from_oklab([0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t))
 }

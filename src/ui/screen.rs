@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use iced::futures::channel::oneshot;
 use iced::widget::canvas::{self, Frame, Stroke};
 use iced::widget::image::Handle;
-use iced::widget::{button, canvas as canvas_widget, column, container, image, progress_bar, row, slider, space, stack, text};
+use iced::widget::{canvas as canvas_widget, column, container, image, progress_bar, row, space, stack, text};
 use iced::{Alignment, Color, Element, Event, Fill, Point, Rectangle, Renderer, Size, Theme, Vector, mouse};
 
+use super::motion::{STILL, appear};
 use super::style::*;
 use super::{App, Message};
 use crate::picture::{self, Crop, MAX_ZOOM, Picture};
@@ -180,54 +181,62 @@ impl canvas::Program<Message> for Outline {
         for (path, stroke) in [edge(2.5, Color::from_rgba(0.0, 0.0, 0.0, 0.55), 1.0), edge(1.0, TEXT, 2.0)] {
             f.stroke(&path, stroke);
         }
+        // The stage's own rounded edge, over the picture's square corners.
+        let edge = canvas::Path::rounded_rectangle(Point::new(-0.5, -0.5), Size::new(b.width + 1.0, b.height + 1.0), 7.5.into());
+        let corners = canvas::Path::new(|p| {
+            p.rectangle(Point::new(-1.0, -1.0), Size::new(b.width + 2.0, b.height + 2.0));
+            p.rounded_rectangle(Point::new(-1.0, -1.0), Size::new(b.width + 2.0, b.height + 2.0), 8.0.into());
+        });
+        f.fill(&corners, canvas::Fill { style: DESK.into(), rule: canvas::fill::Rule::EvenOdd });
+        f.stroke(&edge, Stroke::default().with_color(LINE).with_width(1.0));
         vec![f.into_geometry()]
     }
 }
 
 /// The three sliders' height, and the gap over them.
-const CONTROLS: f32 = 3.0 * 26.0 + 2.0 * 4.0;
-const GAP: f32 = 14.0;
+const CONTROLS: f32 = 3.0 * 28.0;
+const GAP: f32 = 16.0;
+
+/// The picture's place, with its outline over it.
+fn stage<'a>(under: impl Into<Element<'a, Message>>, blank: Option<f32>, over: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    let outline = canvas_widget(Outline { blank }).width(Fill).height(Fill);
+    container(stack![under.into(), outline, over.into()]).padding(1).style(well).width(Fill).height(Fill).into()
+}
 
 pub fn center(app: &App) -> Element<'_, Message> {
-    let filled = |c| canvas_widget(c).width(Fill).height(Fill);
     let Some(p) = &app.screen else {
         let opening = app.screen_loading.is_some();
         // A slow pulse where the picture is about to be.
-        let blank = Some(if opening { 0.35 + 0.25 * (app.t * 4.0).sin() } else { 0.0 });
+        let blank = Some(if !opening { 0.0 } else if *STILL { 0.35 } else { 0.35 + 0.25 * (app.t * 4.0).sin() });
         let words: Element<Message> = if opening {
             space().into()
         } else {
-            column![
-                text("No picture yet").size(16).font(SEMIBOLD),
-                text("PNG, JPEG or GIF,\nup to 5\u{a0}MB").size(13).line_height(1.45).color(MUTED).align_x(Alignment::Center),
-                space().height(6),
-                button(text("Choose picture…").size(13.5).font(SEMIBOLD)).style(primary).padding([8, 14]).on_press_maybe(app.sending.is_none().then_some(Message::ChoosePicture)),
-            ]
-            .spacing(6)
-            .align_x(Alignment::Center)
-            .into()
+            let what = column![
+                t("No picture yet", 16).font(SEMIBOLD),
+                t("PNG, JPEG or GIF,\nup to 5\u{a0}MB", 13).color(MUTED).align_x(Alignment::Center),
+                space().height(8),
+                small("Choose picture…", primary).press(app.sending.is_none().then_some(Message::ChoosePicture)),
+            ];
+            appear("no picture", what.spacing(4).align_x(Alignment::Center), BEZEL).into()
         };
-        let stage = container(stack![canvas_widget(Outline { blank }).width(Fill).height(Fill), container(words).center(Fill)]).padding(1).style(well).width(Fill).height(Fill);
         // The sliders' place is kept, so the frame doesn't change size when a picture opens.
-        return column![stage, space().height(CONTROLS)].spacing(GAP).into();
+        return column![stage(space().width(Fill).height(Fill), blank, container(words).center(Fill)), space().height(CONTROLS)].spacing(GAP).into();
     };
     let now = frame_at(&p.delays, (app.t * 1000.0) as u64);
     let crop = app.screen_crop;
-    let stage = container(stack![filled(Stage { frame: p.frames[now].clone(), size: p.size, crop }), canvas_widget(Outline { blank: None }).width(Fill).height(Fill)])
-        .padding(1)
-        .style(well)
-        .width(Fill)
-        .height(Fill);
-    let mut page = column![stage].spacing(GAP).align_x(Alignment::Center);
+    let picture = canvas_widget(Stage { frame: p.frames[now].clone(), size: p.size, crop }).width(Fill).height(Fill);
+    // Each picture fades in; its frames don't.
+    let which = std::sync::Arc::as_ptr(p) as usize;
+    let mut page = column![stage(appear(which, picture, DESK), None, space())].spacing(GAP).align_x(Alignment::Center);
     if p.frames.len() > 1 {
         let thumb = |i: usize, h: &Handle| -> Element<Message> {
             let on = i == now;
             container(image(h.clone()).width(24).height(42).content_fit(iced::ContentFit::Cover))
-                .padding(2)
-                .style(move |_| container::Style { border: iced::Border { color: if on { SIGNAL } else { Color::TRANSPARENT }, width: 2.0, radius: 3.0.into() }, ..Default::default() })
+                .padding(3)
+                .style(move |_| container::Style { border: iced::Border { color: if on { SIGNAL } else { Color::TRANSPARENT }, width: 2.0, radius: 4.0.into() }, ..Default::default() })
                 .into()
         };
-        page = page.push(scroll_across(row(p.frames.iter().enumerate().map(|(i, h)| thumb(i, h))).spacing(3)));
+        page = page.push(scroll_across(row(p.frames.iter().enumerate().map(|(i, h)| thumb(i, h))).spacing(2)));
     }
 
     // Whole screen pixels, so one step moves the crop by exactly one.
@@ -236,80 +245,72 @@ pub fn center(app: &App) -> Element<'_, Message> {
         let (px, last) = (px_at(pan, spare), spare.round());
         let bar: Element<Message> = if last < 1.0 {
             // Nothing to move this way.
-            container(container(space()).width(Fill).height(4).style(|_| container::Style { background: Some(PANEL.into()), border: iced::Border { radius: 2.0.into(), ..Default::default() }, ..Default::default() })).center_y(22).into()
+            container(container(space()).width(Fill).height(4).style(|_| pill(PANEL, 2.0))).center_y(20).into()
         } else {
-            slider(0.0..=last, px, move |v| {
+            slide(0.0..=last, px, 1.0, move |v| {
                 let mut c = crop;
                 set(&mut c, pan_at(v, last));
                 Message::Crop(c)
             })
-            .step(1.0_f32)
-            .height(22)
-            .into()
         };
         control(name, bar, format!("{px:.0} px"))
     };
-    let zoom = slider(1.0..=MAX_ZOOM, crop.zoom, move |zoom| Message::Crop(Crop { zoom, ..crop })).step(0.01_f32).height(22);
+    let zoom = slide(1.0..=MAX_ZOOM, crop.zoom, 0.01, move |zoom| Message::Crop(Crop { zoom, ..crop }));
     let controls = column![
         along("Left / right", crop.pan.0, sx, |c, v| c.pan.0 = v),
         along("Up / down", crop.pan.1, sy, |c, v| c.pan.1 = v),
-        control("Zoom", zoom.into(), format!("{:.0}%", crop.zoom * 100.0)),
+        control("Zoom", zoom, format!("{:.0}%", crop.zoom * 100.0)),
     ]
-    .spacing(4)
     .height(CONTROLS)
     .max_width(520);
-    page.push(controls).into()
+    page.push(appear("sliders", controls, DESK)).into()
 }
 
 /// A named slider with its value in a column of its own.
 fn control<'a>(name: &'a str, bar: Element<'a, Message>, value: String) -> Element<'a, Message> {
-    row![text(name).size(13.5).color(MUTED).width(84), container(bar).width(Fill), text(value).size(13.5).width(56).align_x(Alignment::End)].spacing(12).height(26).align_y(Alignment::Center).into()
+    row![quiet(name).width(84), container(bar).width(Fill), t(value, 14).width(56).align_x(Alignment::End)].spacing(12).height(28).align_y(Alignment::Center).into()
 }
 
-fn label<'a>(name: &'a str) -> Element<'a, Message> {
-    text(name).size(13).color(MUTED).into()
+/// Whether the page changes by itself: a picture that plays, opens or is being sent.
+pub fn moves(app: &App) -> bool {
+    app.screen_loading.is_some() || app.sending.is_some() || app.screen.as_ref().is_some_and(|p| p.frames.len() > 1)
 }
 
 pub fn panel(app: &App) -> Element<'_, Message> {
     let idle = app.screen_loading.is_none() && app.sending.is_none();
     let about: Element<Message> = match &app.screen {
-        Some(p) => column![
-            text(&p.name).size(15).font(MEDIUM).wrapping(text::Wrapping::None),
-            text(format!("{}, {} × {} px", if p.frames.len() > 1 { format!("{} frames", p.frames.len()) } else { "Still picture".into() }, p.size.0, p.size.1)).size(13).color(MUTED),
-        ]
-        .spacing(3)
-        .into(),
+        Some(p) => {
+            let kind = if p.frames.len() > 1 { format!("{} frames", p.frames.len()) } else { "Still picture".into() };
+            let words = column![t(&p.name, 14).font(MEDIUM).wrapping(text::Wrapping::None), t(format!("{kind}, {} × {} px", p.size.0, p.size.1), 13).color(MUTED)];
+            appear(std::sync::Arc::as_ptr(p) as usize, words, BAR).into()
+        }
         None => app.screen_loading.map_or_else(|| space().into(), |s| prose(s).into()),
     };
-    let small = |name: &'static str, on: Option<Message>| button(text(name).size(13.5)).style(plain).padding([7, 14]).on_press_maybe(on);
     let pick = row![
-        small("Choose picture…", idle.then_some(Message::ChoosePicture)),
-        small("Original picture", (idle && original().is_some()).then_some(Message::OriginalPicture)),
+        small("Choose picture…", plain).press(idle.then_some(Message::ChoosePicture)),
+        small("Original picture", plain).press((idle && original().is_some()).then_some(Message::OriginalPicture)),
     ]
     .spacing(8);
     // The progress bar takes the button's place at the same height.
     let send: Element<Message> = match app.sending {
         Some(total) => {
             let sent = (app.worker.progress.load(std::sync::atomic::Ordering::Relaxed) as usize).min(total);
-            column![progress_bar(0.0..=total as f32, sent as f32).girth(6), text(format!("Sending {sent} of {total}")).size(13).color(MUTED)].spacing(7).into()
+            let bar = progress_bar(0.0..=total as f32, sent as f32).girth(6).style(|_| progress_bar::Style { background: LINE.into(), bar: SIGNAL.into(), border: iced::Border { radius: 3.0.into(), ..Default::default() } });
+            column![bar, t(format!("Sending {sent} of {total}"), 13).color(MUTED)].spacing(4).into()
         }
         None => {
             let ready = idle && app.screen.is_some() && app.connected() && !app.saving;
-            button(text("Send to keyboard").size(14).font(SEMIBOLD)).style(primary).padding([8, 18]).on_press_maybe(ready.then_some(Message::SendPicture)).into()
+            big("Send to keyboard", primary).press(ready.then_some(Message::SendPicture)).into()
         }
     };
     let body = column![
-        label("Picture"),
-        pick,
-        space().height(6),
-        container(send).height(36).align_y(Alignment::Center),
+        column![caption("Picture"), pick].spacing(8),
+        container(appear(app.sending.is_some(), container(send).height(CONTROL).align_y(Alignment::Center), BAR)).height(CONTROL),
         // Its place is kept, so nothing below moves when a picture opens.
-        container(about).height(44).clip(true),
-        space().height(6),
-        label("Clock"),
-        small("Sync clock", (app.sending.is_none() && app.connected()).then_some(Message::SyncClock)),
+        container(about).height(40).clip(true),
+        column![caption("Clock"), small("Sync clock", plain).press((app.sending.is_none() && app.connected()).then_some(Message::SyncClock))].spacing(8),
     ];
-    scroll(body.spacing(10)).height(Fill).into()
+    scroll("screen-panel", body.spacing(16))
 }
 
 #[cfg(test)]

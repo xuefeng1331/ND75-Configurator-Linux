@@ -1,8 +1,9 @@
 //! The Lighting page: effect, brightness, speed, colour and direction, sent to the keyboard as you change them.
 
-use iced::widget::{button, canvas, column, container, row, slider, space, text, text_input, toggler};
-use iced::{Alignment, Color, Element, Fill};
+use iced::widget::{button, canvas, column, container, row, space, text_input};
+use iced::{Alignment, Border, Color, Element, Fill};
 
+use super::motion::{Feel, appear};
 use super::style::*;
 use super::{App, Message, Thumb, color};
 use crate::proto::lighting::{EFFECTS, Lighting, OFF};
@@ -42,8 +43,30 @@ const SWATCHES: [[u8; 3]; 16] = [
 /// The draft field id of the hex code.
 pub const HEX_FIELD: usize = usize::MAX - 2;
 
-fn label<'a>(name: &'a str) -> Element<'a, Message> {
-    text(name).size(13).color(MUTED).into()
+fn rgb8(rgb: [u8; 3]) -> Color {
+    Color::from_rgb8(rgb[0], rgb[1], rgb[2])
+}
+
+/// A ready-made colour. The chosen one gets a ring with a gap, so it shows on white too.
+fn swatch<'a>(rgb: [u8; 3], on: bool, press: Message) -> Element<'a, Message> {
+    let feel = Feel::default();
+    let look = feel.clone();
+    let gap = container(space()).width(Fill).height(Fill).style(move |_| container::Style {
+        border: Border { color: Color { a: look.get().on, ..BAR }, width: 2.0, radius: 4.0.into() },
+        ..Default::default()
+    });
+    act(container(gap).padding(2), move |l| button::Style {
+        background: Some(rgb8(rgb).into()),
+        border: Border { color: blend(blend(LINE, MUTED, l.hover), TEXT, l.on), width: 1.0 + l.on, radius: 6.0.into() },
+        ..Default::default()
+    })
+    .feel(feel)
+    .side(0.0)
+    .wide(30.0)
+    .tall(24.0)
+    .on(on)
+    .press(press)
+    .into()
 }
 
 pub fn panel(app: &App) -> Element<'_, Message> {
@@ -56,49 +79,32 @@ pub fn panel(app: &App) -> Element<'_, Message> {
     };
 
     // Two columns of effect names, in the website's order.
-    let pick = |i: usize| {
-        let on = i == l.effect as usize;
-        button(text(EFFECTS[i].name).size(12.5).font(MEDIUM))
-            .width(Fill)
-            .padding([5, 8])
-            .style(move |_, status| effect_button(on)(status))
-            .on_press(Message::SetLighting(app.state.lighting[i]))
-    };
+    let pick = |i: usize| act(t(EFFECTS[i].name, 13).font(MEDIUM), effect_button).wide(Fill).tall(28.0).side(8.0).on(i == l.effect as usize).press(Message::SetLighting(app.state.lighting[i]));
     let effects = column((0..EFFECTS.len()).step_by(2).map(|i| row![pick(i), pick(i + 1)].spacing(4).into())).spacing(4);
 
-    let mut body = column![label("Effect"), effects].spacing(8);
+    // Controls the last effect didn't have fade in.
+    let mut body = column![column![caption("Effect"), effects].spacing(8)].spacing(16);
     if l.effect != OFF {
-        body = body.push(space().height(4));
-        body = body.push(column![label("Brightness"), slider(0..=5u8, l.brightness, move |b| set(&|n| n.brightness = b))].spacing(6));
-        body = body.push(column![label("Speed"), slider(0..=5u8, l.speed, move |v| set(&|n| n.speed = v))].spacing(6));
+        body = body.push(appear("Brightness", group("Brightness", slide(0.0..=5.0, l.brightness as f32, 1.0, move |b| set(&|n| n.brightness = b as u8))), BAR));
+        body = body.push(appear("Speed", group("Speed", slide(0.0..=5.0, l.speed as f32, 1.0, move |v| set(&|n| n.speed = v as u8))), BAR));
     }
     if !effect.directions.is_empty() {
         let ways = effect.directions.iter().map(|&(value, name)| (name, Some(set(&|n| n.direction = value))));
-        body = body.push(column![label("Direction"), segments(ways, app.thumb(Thumb::Direction), 68.0)].spacing(6));
+        let on = effect.directions.iter().position(|d| d.0 == l.direction).unwrap_or(0);
+        body = body.push(appear("Direction", column![caption("Direction"), segments(ways, on, app.thumb(Thumb::Direction), 72.0)].spacing(8), BAR));
     }
     if effect.color {
-        body = body.push(toggler(l.multicolor).label("Multicolour").text_size(14).on_toggle(move |m| set(&|n| n.multicolor = m)));
+        body = body.push(appear("Multicolour", switch("Multicolour", app.thumb(Thumb::Multicolour), set(&|n| n.multicolor = !n.multicolor)), BAR));
         if !l.multicolor {
-            let swatch = |rgb: [u8; 3]| {
-                let on = rgb == l.rgb;
-                button(space().width(22).height(22))
-                    .padding(0)
-                    .style(move |_, _| button::Style {
-                        background: Some(Color::from_rgb8(rgb[0], rgb[1], rgb[2]).into()),
-                        border: iced::Border { color: if on { TEXT } else { LINE }, width: if on { 2.0 } else { 1.0 }, radius: 6.0.into() },
-                        ..Default::default()
-                    })
-                    .on_press(set(&|n| n.rgb = rgb))
-                    .into()
-            };
-            let swatches = column(SWATCHES.chunks(8).map(|c| row(c.iter().map(|&rgb| swatch(rgb))).spacing(6).into())).spacing(6);
+            let swatches = column(SWATCHES.chunks(8).map(|c| row(c.iter().map(|&rgb| swatch(rgb, rgb == l.rgb, set(&|n| n.rgb = rgb)))).spacing(8).into())).spacing(8);
             let channel = |i: usize, name: &'static str| {
                 row![
-                    text(name).size(13).color(MUTED).width(14),
-                    slider(0..=255u8, l.rgb[i], move |v| set(&|n| n.rgb[i] = v)),
-                    text(l.rgb[i].to_string()).size(13).width(28).align_x(Alignment::End),
+                    quiet(name).width(12),
+                    slide(0.0..=255.0, l.rgb[i] as f32, 1.0, move |v| set(&|n| n.rgb[i] = v as u8)),
+                    t(l.rgb[i].to_string(), 14).width(28).align_x(Alignment::End),
                 ]
                 .spacing(8)
+                .height(28)
                 .align_y(Alignment::Center)
                 .into()
             };
@@ -106,25 +112,19 @@ pub fn panel(app: &App) -> Element<'_, Message> {
                 Some((f, s)) if *f == HEX_FIELD => s.clone(),
                 _ => color::hex(l.rgb),
             };
-            let now = container(space().width(30).height(30)).style(move |_| container::Style {
-                background: Some(Color::from_rgb8(l.rgb[0], l.rgb[1], l.rgb[2]).into()),
-                border: iced::Border { color: LINE, width: 1.0, radius: 7.0.into() },
-                ..Default::default()
-            });
-            let code = row![now, text_input("#RRGGBB", &hex).on_input(Message::LightHex).size(14).padding([6, 9]).width(112).style(field)].spacing(10).align_y(Alignment::Center);
-            body = body.push(
-                column![
-                    label("Colour"),
-                    canvas(color::ColorBoard { light: l }).width(Fill).height(170),
-                    code,
-                    swatches,
-                    column((0..3).map(|i| channel(i, ["R", "G", "B"][i]))).spacing(4),
-                ]
-                .spacing(10),
-            );
+            let now = container(space().width(CONTROL).height(CONTROL)).style(move |_| container::Style { border: Border { color: LINE, width: 1.0, radius: 8.0.into() }, ..pill(rgb8(l.rgb), 8.0) });
+            let code = row![now, field(text_input("#RRGGBB", &hex).on_input(Message::LightHex).padding([6, 10]).width(112), 14)].spacing(8).align_y(Alignment::Center);
+            let colour = column![
+                column![caption("Colour"), canvas(color::ColorBoard { light: l }).width(Fill).height(168)].spacing(8),
+                code,
+                swatches,
+                column((0..3).map(|i| channel(i, ["R", "G", "B"][i]))),
+            ]
+            .spacing(12);
+            body = body.push(appear("Colour", colour, BAR));
         }
     }
-    scroll(body.spacing(14)).height(Fill).into()
+    scroll("lighting-panel", body)
 }
 
 #[cfg(test)]
