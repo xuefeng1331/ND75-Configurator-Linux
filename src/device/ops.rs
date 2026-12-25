@@ -246,7 +246,8 @@ mod tests {
         let progress = AtomicU32::new(0);
         let chunk = Box::new([0u8; CHUNK]);
         let m = Macro { name: "m".into(), events: vec![MacroEvent { usage: 4, down: true, delay_ms: 10 }], mode: 0, count: 0, even: None };
-        let attempts: [&dyn Fn(&mut FakeKeyboard) -> Result<(), DeviceError>; 5] = [
+        type Write<'a> = &'a dyn Fn(&mut FakeKeyboard) -> Result<(), DeviceError>;
+        let attempts: [Write; 5] = [
             &|f| write_layer(f, LayerId::Main, &Layer::defaults()),
             &|f| write_lighting(f, &Lighting::default_for(10)),
             &|f| write_macros(f, std::slice::from_ref(&m)),

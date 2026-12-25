@@ -21,6 +21,9 @@ pub struct State {
     pub macros_written_once: bool,
     /// The macros last saved to the keyboard, which can't be read back: edits are pending until they match.
     pub macros_on_keyboard: Vec<Macro>,
+    /// A macro write failed partway, so the keyboard may hold half of it: the macros count as unsaved
+    /// until the next successful write.
+    pub macros_unknown: bool,
 }
 
 impl Default for State {
@@ -32,6 +35,7 @@ impl Default for State {
             effect: 0,
             macros_written_once: false,
             macros_on_keyboard: vec![],
+            macros_unknown: false,
         }
     }
 }

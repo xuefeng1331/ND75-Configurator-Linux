@@ -98,6 +98,8 @@ pub enum Message {
     Imported(Option<Result<store::Setup, String>>),
     Export,
     Exported(Option<Result<(), String>>),
+    /// Try reading a layer that couldn't be read.
+    ReadAgain,
 }
 
 /// A question that needs a yes before something hard to undo.
@@ -157,6 +159,8 @@ struct App {
     setup_sel: Option<usize>,
     /// The name being typed for "Save as…".
     naming: Option<String>,
+    /// Where the app's settings are kept.
+    config: std::path::PathBuf,
 }
 
 
@@ -213,7 +217,14 @@ fn pending(keyboard: &[Option<Layer>; 2], edit: &[Option<Layer>; 2]) -> usize {
 
 impl App {
     fn boot() -> (App, Task<Message>) {
-        let app = App {
+        let app = App::new(store::config_dir());
+        let probe = app.ask(Job::Probe);
+        (app, probe)
+    }
+
+    /// `config` is where the app's settings live: the real folder, or a temporary one in tests.
+    fn new(config: std::path::PathBuf) -> App {
+        App {
             worker: Worker::start(),
             page: Page::Keys,
             conn: Conn::Missing,
@@ -223,7 +234,8 @@ impl App {
             keyboard: [None, None],
             edit: [None, None],
             selected: vec![],
-            state: store::load(&store::config_dir()),
+            state: store::load(&config),
+            config,
             notice: None,
             search: String::new(),
             category: Category::LettersNumbers,
@@ -247,9 +259,7 @@ impl App {
             sending: None,
             setup_sel: None,
             naming: None,
-        };
-        let probe = app.ask(Job::Probe);
-        (app, probe)
+        }
     }
 
     fn ask(&self, job: Job) -> Task<Message> {
@@ -288,7 +298,29 @@ impl App {
 
     /// Key slots that differ from the keyboard, plus one if the macros do.
     fn changes(&self) -> usize {
-        pending(&self.keyboard, &self.edit) + usize::from(self.state.macros != self.state.macros_on_keyboard)
+        pending(&self.keyboard, &self.edit) + usize::from(self.macros_unsaved())
+    }
+
+    fn macros_unsaved(&self) -> bool {
+        self.state.macros != self.state.macros_on_keyboard || self.state.macros_unknown
+    }
+
+    /// A lost keyboard counts as unplugged, so the next probe that finds it reads it afresh.
+    fn note_lost(&mut self, e: &DeviceError) {
+        if *e == DeviceError::Disconnected {
+            self.conn = Conn::Missing;
+        }
+    }
+
+    /// After a failed save or reset a layer may be half-written: read the keyboard again now,
+    /// or when it comes back if it was lost.
+    fn reread_after(&mut self, e: &DeviceError) -> Task<Message> {
+        self.note_lost(e);
+        if !self.connected() {
+            return Task::none();
+        }
+        self.reading = true;
+        self.ask(Job::ReadAll)
     }
 
     fn sync_modes(&mut self) {
@@ -335,7 +367,7 @@ impl App {
     }
 
     fn remember(&mut self) {
-        if let Err(e) = store::save(&store::config_dir(), &self.state) {
+        if let Err(e) = store::save(&self.config, &self.state) {
             self.notice = Some(format!("Couldn't save the app's settings: {e}"));
         }
     }
@@ -370,12 +402,18 @@ impl App {
                         }
                         Err(e) => {
                             self.keyboard[i] = None;
+                            self.note_lost(&e);
                             self.notice = Some(format!("Couldn't read the {}: {e}", if i == 0 { "main layer" } else { "Fn layer" }));
                         }
                     }
                 }
             }
             Message::Reply(Reply::Done(_)) => {}
+            Message::ReadAgain if self.connected() && !self.reading && !self.saving => {
+                self.reading = true;
+                return self.ask(Job::ReadAll);
+            }
+            Message::ReadAgain => {}
             Message::Page(p) => {
                 if self.recording {
                     self.stop_recording();
@@ -433,7 +471,7 @@ impl App {
                     self.stop_recording();
                 }
                 let jobs = keys::layers_to_save(&self.keyboard, &self.edit);
-                let macros = (self.state.macros != self.state.macros_on_keyboard).then(|| self.state.macros.clone());
+                let macros = self.macros_unsaved().then(|| self.state.macros.clone());
                 if (jobs.is_empty() && macros.is_none()) || self.saving {
                     return Task::none();
                 }
@@ -466,7 +504,7 @@ impl App {
                     Ok(()) => {
                         if let Some(m) = self.writing_macros.take() {
                             self.state.macros_on_keyboard = m;
-                            self.state.macros_written_once = true;
+                            (self.state.macros_written_once, self.state.macros_unknown) = (true, false);
                             self.remember();
                         }
                         self.notice = Some("Saved to keyboard".into());
@@ -474,8 +512,12 @@ impl App {
                         return self.ask(Job::ReadAll);
                     }
                     Err(e) => {
-                        self.writing_macros = None;
+                        if self.writing_macros.take().is_some() {
+                            self.state.macros_unknown = true;
+                            self.remember();
+                        }
                         self.notice = Some(format!("Couldn't save: {e}"));
+                        return self.reread_after(&e);
                     }
                 }
             }
@@ -628,6 +670,9 @@ impl App {
             }
             Message::PictureSent(result) => {
                 self.sending = None;
+                if let Err(e) = &result {
+                    self.note_lost(e);
+                }
                 self.notice = Some(match result {
                     Ok(()) => "Picture sent to the keyboard".into(),
                     Err(e) => format!("Couldn't send the picture: {e}"),
@@ -642,6 +687,9 @@ impl App {
                 });
             }
             Message::ClockSet(result) => {
+                if let Err(e) = &result {
+                    self.note_lost(e);
+                }
                 let now = crate::proto::local_now();
                 self.notice = Some(match result {
                     Ok(()) => format!("Clock set to {:02}:{:02}", now.hour, now.minute),
@@ -841,6 +889,7 @@ impl App {
             }
             Message::LightDone(result) => {
                 if let Err(e) = result {
+                    self.note_lost(&e);
                     self.notice = Some(format!("Couldn't change the lighting: {e}"));
                 }
                 if let Some(next) = self.live.done() {
@@ -858,7 +907,10 @@ impl App {
                         self.reading = true;
                         return self.ask(Job::ReadAll);
                     }
-                    Err(e) => self.notice = Some(format!("Couldn't reset: {e}")),
+                    Err(e) => {
+                        self.notice = Some(format!("Couldn't reset: {e}"));
+                        return self.reread_after(&e);
+                    }
                 }
             }
         }
@@ -979,8 +1031,18 @@ impl App {
     fn keys_center(&self) -> Element<'_, Message> {
         let i = index(self.layer);
         let (Some(layer), Some(baseline)) = (&self.edit[i], &self.keyboard[i]) else {
-            let why = if self.reading { "Reading the keyboard…" } else { "This layer couldn't be read. Unplug the keyboard and plug it in again." };
-            return center(text(why).color(MUTED)).into();
+            if self.reading {
+                return center(text("Reading the keyboard…").color(MUTED)).into();
+            }
+            return center(
+                column![
+                    text("This layer couldn't be read.").color(MUTED),
+                    button(text("Read again").size(13.5)).style(plain).padding([6, 14]).on_press(Message::ReadAgain),
+                ]
+                .spacing(12)
+                .align_x(Alignment::Center),
+            )
+            .into();
         };
         let names: Vec<String> = self.state.macros.iter().map(|m| m.name.clone()).collect();
         let (selected, id) = (&self.selected, self.layer);
@@ -1096,6 +1158,57 @@ fn vrule<'a>() -> Element<'a, Message> {
 mod tests {
     use super::*;
     use crate::proto::Action;
+
+    /// An app on a fresh settings folder of its own, connected, with both layers read as factory.
+    /// Its worker never opens a keyboard, so jobs come back NotFound. Never send Message::Tick in a
+    /// test: that probes, and a probe opens the real keyboard.
+    fn test_app(name: &str) -> App {
+        let dir = std::env::temp_dir().join(format!("nd75-app-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = App::new(dir);
+        app.conn = Conn::Connected { version: "V101".into() };
+        app.keyboard = [Some(Layer::defaults()), Some(Layer::defaults())];
+        app.edit = app.keyboard.clone();
+        app
+    }
+
+    #[test]
+    fn a_lost_keyboard_is_read_again_when_it_comes_back() {
+        let mut app = test_app("lost");
+        let _ = app.update(Message::Saved(Err(DeviceError::Disconnected)));
+        assert_eq!(app.conn, Conn::Missing);
+        let _ = app.update(Message::Reply(Reply::Status(Conn::Connected { version: "V101".into() })));
+        assert!(app.reading, "the keyboard came back but wasn't read again");
+    }
+
+    #[test]
+    fn a_failed_save_reads_the_keyboard_again() {
+        let mut app = test_app("failed-save");
+        let _ = app.update(Message::Saved(Err(DeviceError::BadReply("refused".into()))));
+        assert!(app.reading);
+        let mut app = test_app("failed-reset");
+        let _ = app.update(Message::ResetDone(Err(DeviceError::BadReply("refused".into()))));
+        assert!(app.reading);
+    }
+
+    #[test]
+    fn an_unreadable_layer_can_be_read_again() {
+        let mut app = test_app("read-again");
+        app.keyboard[1] = None;
+        let _ = app.update(Message::ReadAgain);
+        assert!(app.reading);
+    }
+
+    #[test]
+    fn macros_count_as_unsaved_after_a_failed_macro_write() {
+        let mut app = test_app("macros-unknown");
+        let m = crate::proto::macros::Macro { name: "m".into(), events: vec![], mode: 0, count: 0, even: None };
+        (app.state.macros, app.state.macros_on_keyboard) = (vec![m.clone()], vec![]);
+        app.writing_macros = Some(vec![m.clone()]);
+        let _ = app.update(Message::Saved(Err(DeviceError::BadReply("refused".into()))));
+        app.state.macros_on_keyboard = vec![m]; // even if the list matches, the keyboard may hold half of it
+        assert_eq!(app.changes(), 1);
+    }
 
     #[test]
     fn setup_load_marks_pending() {
