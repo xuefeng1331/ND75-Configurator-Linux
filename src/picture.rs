@@ -74,7 +74,9 @@ pub fn delays(p: &Picture) -> Vec<u8> {
     p.delays_ms
         .iter()
         .map(|&ms| match (p.frames.len(), ms) {
-            (1, _) => 0,
+            // A 0 delay (what the website writes for stills) left the keyboard's screen menus unresponsive;
+            // the original GIF's 210 ms frames leave them working.
+            (1, _) => 105,
             // Browsers show 0 and 10 ms GIF delays as 100 ms; so does the app.
             (_, ms) if ms <= 10 => 50,
             (_, ms) => (ms / 2).clamp(1, 255) as u8,
@@ -119,7 +121,8 @@ mod tests {
         let (frames, delays) = render(&load(&path).unwrap(), (0.0, 0.0));
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].len(), W * H * 4);
-        assert_eq!(delays, [0]);
+        // A still picture keeps the original GIF's 210 ms frame time, never 0.
+        assert_eq!(delays, [105]);
         assert_eq!(pixel(&frames[0], 0, 0), [0, 255, 0, 255]);
         assert_eq!(pixel(&frames[0], W - 1, H - 1), [0, 255, 0, 255]);
     }
