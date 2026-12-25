@@ -12,11 +12,14 @@ pub const DESK: Color = hex(0x1B1F24);
 pub const BAR: Color = hex(0x1F242A);
 pub const PANEL: Color = hex(0x232830);
 pub const LINE: Color = hex(0x343B45);
-pub const CASE: Color = hex(0x2E343C);
-pub const CAP: Color = hex(0xD9D4C7);
-pub const MOD: Color = hex(0x737B86);
-pub const INK: Color = hex(0x1A1D21);
-pub const MOD_INK: Color = hex(0xF1F2F3);
+/// The user's Jet Black ND75: black anodised case, warm-white alphas, black modifiers.
+pub const CASE: Color = hex(0x141518);
+pub const CAP: Color = hex(0xE9E8E4);
+pub const MOD: Color = hex(0x2C2D31);
+pub const INK: Color = hex(0x1C1D20);
+pub const MOD_INK: Color = hex(0xE6E6E3);
+/// The little screen right of Enter.
+pub const BEZEL: Color = hex(0x08090B);
 pub const TEXT: Color = hex(0xE7E9EC);
 pub const MUTED: Color = hex(0x9AA3AE);
 pub const SIGNAL: Color = hex(0x7FD1C7);
@@ -27,7 +30,7 @@ pub const DANGER: Color = hex(0xE5735F);
 pub const SEG_ON: Color = hex(0x3A424D);
 /// A changed legend, on a light cap and on a grey one.
 pub const NEW_ON_CAP: Color = hex(0x0E5E56);
-pub const NEW_ON_MOD: Color = hex(0xC9F3EE);
+pub const NEW_ON_MOD: Color = SIGNAL;
 
 pub const FONTS: [&[u8]; 4] = [
     include_bytes!("../../assets/fonts/Barlow-Regular.ttf"),

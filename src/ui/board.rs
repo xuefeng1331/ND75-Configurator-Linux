@@ -31,9 +31,9 @@ pub struct Board<'a> {
     pub macro_names: Vec<String>,
 }
 
-/// Grey caps: everything that isn't a letter, number, punctuation, F-key or space (as in the mockup).
-fn grey(k: &PhysKey) -> bool {
-    !matches!(k.default, Action::Key { mods: 0, usage: 0x04..=0x27 | 0x2C..=0x38 | 0x3A..=0x45 })
+/// Black caps on the Jet Black ND75: everything but letters, numbers, punctuation, space, F1–F4 and F9–F12.
+fn dark(k: &PhysKey) -> bool {
+    !matches!(k.default, Action::Key { mods: 0, usage: 0x04..=0x27 | 0x2C..=0x38 | 0x3A..=0x3D | 0x42..=0x45 })
 }
 
 /// The Fn key switches layers in the firmware and can't be changed.
@@ -85,10 +85,16 @@ impl canvas::Program<Message> for Board<'_> {
         let u = unit_for(bounds.size());
         let mut f = Frame::new(renderer, bounds.size());
         let case = size_for(u);
-        f.fill(&Path::rounded_rectangle(Point::ORIGIN, case, (RIM * u).into()), CASE);
+        let shell = Path::rounded_rectangle(Point::new(0.5, 0.5), Size::new(case.width - 1.0, case.height - 1.0), (RIM * u).into());
+        f.fill(&shell, CASE);
+        // The anodised edge catches a little light, so the black case still reads on the dark window.
+        f.stroke(&shell, Stroke::default().with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.10)).with_width(1.0));
+        let screen = Rectangle::new(Point::new((RIM + 15.08) * u, (RIM + 3.5) * u), Size::new(0.84 * u, 1.5 * u));
+        f.fill(&Path::rounded_rectangle(screen.position(), screen.size(), (0.08 * u).into()), BEZEL);
+        f.stroke(&Path::rounded_rectangle(screen.position(), screen.size(), (0.08 * u).into()), Stroke::default().with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.06)).with_width(1.0));
         for (i, k) in KEYS.iter().enumerate().filter(|(_, k)| !k.iso) {
             let r = cap_rect(k, u);
-            let base = if grey(k) { MOD } else { CAP };
+            let base = if dark(k) { MOD } else { CAP };
             let shade = Color::from_rgb(base.r * 0.8, base.g * 0.8, base.b * 0.8);
             let radius = 0.12 * u;
             if self.selected.contains(&i) {
@@ -102,7 +108,7 @@ impl canvas::Program<Message> for Board<'_> {
             f.fill(&Path::rounded_rectangle(top.position(), top.size(), (0.09 * u).into()), Color::from_rgba(1.0, 1.0, 1.0, 0.09));
 
             let (content, new) = self.legend(k);
-            let color = match (new, grey(k)) {
+            let color = match (new, dark(k)) {
                 (true, true) => NEW_ON_MOD,
                 (true, false) => NEW_ON_CAP,
                 (false, true) => MOD_INK,
