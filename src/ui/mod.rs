@@ -1,0 +1,346 @@
+//! The app window: mockup A (pages on the left, keyboard in the middle, settings on the right).
+
+mod board;
+mod style;
+
+use std::time::Duration;
+
+use iced::widget::{button, canvas, center, column, container, responsive, row, space, text};
+use iced::{Alignment, Element, Fill, Size, Subscription, Task, clipboard, window};
+
+use crate::device::DeviceError;
+use crate::proto::{Layer, LayerId};
+use crate::store::{self, State};
+use crate::worker::{Conn, Job, Reply, Worker};
+use board::Board;
+use style::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Keys,
+    Lighting,
+    Macros,
+    Screen,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Tick,
+    Reply(Reply),
+    Page(Page),
+    Layer(LayerId),
+    KeyClicked { key: usize, add: bool },
+    UndoAll,
+    CopyCommand,
+}
+
+struct App {
+    worker: Worker,
+    page: Page,
+    conn: Conn,
+    /// A probe is on its way; don't queue another.
+    probing: bool,
+    reading: bool,
+    layer: LayerId,
+    /// Each layer as last read from the keyboard; None if it couldn't be read.
+    keyboard: [Option<Layer>; 2],
+    /// The same layers with the changes not saved yet.
+    edit: [Option<Layer>; 2],
+    /// Indices into KEYS.
+    selected: Vec<usize>,
+    state: State,
+    notice: Option<String>,
+}
+
+const RULE: &str = include_str!("../../assets/70-nd75.rules");
+
+fn udev_command() -> String {
+    format!(
+        "echo '{}' | sudo tee /etc/udev/rules.d/70-nd75.rules && sudo udevadm control --reload && sudo udevadm trigger",
+        RULE.trim()
+    )
+}
+
+pub fn run() -> iced::Result {
+    let mut app = iced::application(App::boot, App::update, App::view)
+        .title("ND75")
+        .theme(|_: &App| theme())
+        .window(window::Settings {
+            size: Size::new(1240.0, 720.0),
+            min_size: Some(Size::new(1000.0, 620.0)),
+            platform_specific: window::settings::PlatformSpecific { application_id: "nd75".into(), ..Default::default() },
+            ..Default::default()
+        })
+        .default_font(BODY)
+        .subscription(App::subscription);
+    for f in FONTS {
+        app = app.font(f);
+    }
+    app.run()
+}
+
+fn index(id: LayerId) -> usize {
+    match id {
+        LayerId::Main => 0,
+        LayerId::Fn => 1,
+    }
+}
+
+/// How many key slots differ from what the keyboard holds, over the layers that were read.
+fn pending(keyboard: &[Option<Layer>; 2], edit: &[Option<Layer>; 2]) -> usize {
+    keyboard
+        .iter()
+        .zip(edit)
+        .filter_map(|(k, e)| Some(k.as_ref()?.0.iter().zip(e.as_ref()?.0.iter()).filter(|(a, b)| a != b).count()))
+        .sum()
+}
+
+impl App {
+    fn boot() -> (App, Task<Message>) {
+        let app = App {
+            worker: Worker::start(),
+            page: Page::Keys,
+            conn: Conn::Missing,
+            probing: true,
+            reading: false,
+            layer: LayerId::Main,
+            keyboard: [None, None],
+            edit: [None, None],
+            selected: vec![],
+            state: store::load(&store::config_dir()),
+            notice: None,
+        };
+        let probe = app.ask(Job::Probe);
+        (app, probe)
+    }
+
+    fn ask(&self, job: Job) -> Task<Message> {
+        Task::perform(self.worker.request(job), Message::Reply)
+    }
+
+    fn connected(&self) -> bool {
+        matches!(self.conn, Conn::Connected { .. })
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick)
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Tick if !self.probing => {
+                self.probing = true;
+                return self.ask(Job::Probe);
+            }
+            Message::Tick => {}
+            Message::Reply(Reply::Status(conn)) => {
+                self.probing = false;
+                let fresh = !self.connected() && matches!(conn, Conn::Connected { .. });
+                self.conn = conn;
+                if fresh {
+                    self.reading = true;
+                    return self.ask(Job::ReadAll);
+                }
+            }
+            Message::Reply(Reply::Layers { main, fn_ }) => {
+                self.reading = false;
+                for (i, read) in [main, fn_].into_iter().enumerate() {
+                    match read {
+                        Ok(layer) => {
+                            // Changes made before a reconnect stay, so Save can be retried.
+                            if self.edit[i].is_none() {
+                                self.edit[i] = Some(layer.clone());
+                            }
+                            self.keyboard[i] = Some(layer);
+                        }
+                        Err(e) => {
+                            self.keyboard[i] = None;
+                            self.notice = Some(format!("Couldn't read the {}: {e}", if i == 0 { "main layer" } else { "Fn layer" }));
+                        }
+                    }
+                }
+            }
+            Message::Reply(Reply::Done(_)) => {}
+            Message::Page(p) => self.page = p,
+            Message::Layer(id) => self.layer = id,
+            Message::KeyClicked { key, add } => {
+                if add {
+                    if let Some(at) = self.selected.iter().position(|&k| k == key) {
+                        self.selected.remove(at);
+                    } else {
+                        self.selected.push(key);
+                    }
+                } else {
+                    self.selected = vec![key];
+                }
+            }
+            Message::UndoAll => {
+                self.edit = self.keyboard.clone();
+                self.notice = None;
+            }
+            Message::CopyCommand => return clipboard::write(udev_command()),
+        }
+        Task::none()
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let top = container(
+            row![
+                text("ND75").font(SEMIBOLD).size(15),
+                space().width(Fill),
+                button(text("Import").size(13.5)).style(plain).padding([5, 12]),
+                button(text("Export").size(13.5)).style(plain).padding([5, 12]),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .height(46)
+        .padding([0, 16])
+        .align_y(Alignment::Center)
+        .style(fill(BAR));
+
+        let middle: Element<Message> = match &self.conn {
+            Conn::Connected { .. } => row![self.center(), vrule(), self.inspector()].into(),
+            Conn::Missing => self.away(DeviceError::NotFound, false),
+            Conn::NoPermission => self.away(DeviceError::NoPermission, true),
+        };
+
+        column![top, hrule(), row![self.rail(), vrule(), middle].height(Fill), hrule(), self.status()].into()
+    }
+
+    fn rail(&self) -> Element<'_, Message> {
+        let link = |page: Page, name: &'static str| {
+            button(text(name).font(MEDIUM).size(15)).width(Fill).padding([9, 12]).style(tab(self.page == page)).on_press(Message::Page(page))
+        };
+        let foot: Element<Message> = match &self.conn {
+            Conn::Connected { version } => column![
+                row![text("●").size(10).color(GOOD), text("Connected").size(12.5).color(MUTED)].spacing(6).align_y(Alignment::Center),
+                text(format!("Firmware {version}")).size(12.5).color(MUTED),
+            ]
+            .into(),
+            Conn::Missing => text("Not connected").size(12.5).color(MUTED).into(),
+            Conn::NoPermission => text("No permission").size(12.5).color(MUTED).into(),
+        };
+        column![
+            link(Page::Keys, "Keys"),
+            link(Page::Lighting, "Lighting"),
+            link(Page::Macros, "Macros"),
+            link(Page::Screen, "Screen"),
+            space().height(Fill),
+            container(foot).padding([10, 12]),
+        ]
+        .spacing(3)
+        .padding([14, 10])
+        .width(168)
+        .into()
+    }
+
+    fn center(&self) -> Element<'_, Message> {
+        let content: Element<Message> = match self.page {
+            Page::Keys => self.keys_center(),
+            _ => center(text("")).into(),
+        };
+        container(content).width(Fill).height(Fill).padding(24).into()
+    }
+
+    fn keys_center(&self) -> Element<'_, Message> {
+        let i = index(self.layer);
+        let (Some(layer), Some(baseline)) = (&self.edit[i], &self.keyboard[i]) else {
+            let why = if self.reading { "Reading the keyboard…" } else { "This layer couldn't be read. Unplug the keyboard and plug it in again." };
+            return center(text(why).color(MUTED)).into();
+        };
+        let names: Vec<String> = self.state.macros.iter().map(|m| m.name.clone()).collect();
+        let (selected, id) = (&self.selected, self.layer);
+        responsive(move |space| {
+            let seg = |to: LayerId, name: &'static str| {
+                button(text(name).font(MEDIUM).size(14)).padding([6, 18]).style(segment(id == to)).on_press(Message::Layer(to))
+            };
+            // Room left for the drawing after the layer switch, the hint and the gaps between them.
+            let size = board::size_for(board::unit_for(Size::new(space.width, (space.height - 110.0).max(60.0))));
+            let board = Board { layer, id, baseline, selected, macro_names: names.clone() };
+            center(
+                column![
+                    container(row![seg(LayerId::Main, "Main layer"), seg(LayerId::Fn, "Fn layer")]).padding(3).style(card),
+                    canvas(board).width(size.width).height(size.height),
+                    text("Click a key to change what it does. Shift-click to pick several.").size(13.5).color(MUTED),
+                ]
+                .spacing(18)
+                .align_x(Alignment::Center),
+            )
+            .into()
+        })
+        .into()
+    }
+
+    fn inspector(&self) -> Element<'_, Message> {
+        let body = text("Click a key to change what it does.").size(13.5).color(MUTED);
+        container(body).width(330).height(Fill).padding(18).style(fill(BAR)).into()
+    }
+
+    /// Shown instead of the pages while the keyboard can't be used.
+    fn away(&self, why: DeviceError, command: bool) -> Element<'_, Message> {
+        let mut body = column![text(why.to_string()).font(SEMIBOLD).size(19)].spacing(12).max_width(560);
+        if command {
+            body = body.push(text("Run this once in a terminal. It lets your user account open the ND75 and nothing else.").size(14).color(MUTED));
+            body = body.push(container(text(udev_command()).font(iced::Font::MONOSPACE).size(12.5)).padding(12).width(Fill).style(well));
+            body = body.push(button(text("Copy command").size(13.5)).style(plain).padding([6, 14]).on_press(Message::CopyCommand));
+        } else {
+            body = body.push(text("The app finds it by itself once it's plugged in.").size(14).color(MUTED));
+        }
+        center(body).padding(24).into()
+    }
+
+    fn status(&self) -> Element<'_, Message> {
+        let n = pending(&self.keyboard, &self.edit);
+        let changes: Element<Message> = match n {
+            0 => space().into(),
+            1 => text("● 1 change not saved").size(13.5).font(MEDIUM).color(AMBER).into(),
+            n => text(format!("● {n} changes not saved")).size(13.5).font(MEDIUM).color(AMBER).into(),
+        };
+        let notice = text(self.notice.clone().unwrap_or_default()).size(13).color(MUTED);
+        container(
+            row![
+                changes,
+                notice,
+                space().width(Fill),
+                button(text("Undo all").size(13.5).font(SEMIBOLD)).style(plain).padding([7, 14]).on_press_maybe((n > 0).then_some(Message::UndoAll)),
+                button(text("Save to keyboard").size(13.5).font(SEMIBOLD)).style(primary).padding([7, 14]),
+            ]
+            .spacing(14)
+            .align_y(Alignment::Center),
+        )
+        .height(52)
+        .padding([0, 16])
+        .align_y(Alignment::Center)
+        .style(fill(BAR))
+        .into()
+    }
+}
+
+fn hrule<'a>() -> Element<'a, Message> {
+    container(space()).width(Fill).height(1).style(fill(LINE)).into()
+}
+
+fn vrule<'a>() -> Element<'a, Message> {
+    container(space()).width(1).height(Fill).style(fill(LINE)).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::Action;
+
+    #[test]
+    fn pending_count_counts_changed_slots() {
+        let base = Layer::defaults();
+        let mut changed = base.clone();
+        changed.0[1] = Action::Media(0xE2);
+        changed.0[20] = Action::Key { mods: 1, usage: 6 };
+        let keyboard = [Some(base.clone()), Some(base.clone())];
+        assert_eq!(pending(&keyboard, &[Some(base.clone()), Some(base.clone())]), 0);
+        assert_eq!(pending(&keyboard, &[Some(changed.clone()), Some(base.clone())]), 2);
+        assert_eq!(pending(&keyboard, &[Some(changed.clone()), Some(changed.clone())]), 4);
+        // A layer that couldn't be read has nothing to compare against, so it never counts.
+        assert_eq!(pending(&[None, Some(base.clone())], &[Some(changed), None]), 0);
+    }
+}

@@ -57,6 +57,11 @@ pub fn open() -> Result<(HidTransport, String), DeviceError> {
     Ok((HidTransport { control: control_dev, screen }, name))
 }
 
+/// Whether the keyboard's control interface is still plugged in. Lists USB devices only; sends the keyboard nothing.
+pub fn present() -> bool {
+    HidApi::new().is_ok_and(|api| api.device_list().any(|d| d.vendor_id() == VID && d.product_id() == PID && d.usage_page() == CONTROL_PAGE))
+}
+
 fn open_one(api: &HidApi, info: &DeviceInfo) -> Result<HidDevice, DeviceError> {
     info.open_device(api).map_err(|e| {
         // hidapi's message is vague; asking the OS directly tells a missing udev rule apart.

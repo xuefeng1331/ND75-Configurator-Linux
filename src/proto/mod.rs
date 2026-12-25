@@ -61,7 +61,6 @@ pub type Packet = [u8; 64];
 pub const START: u8 = 0x18;
 pub const END: u8 = 0x02;
 pub const INFO: u8 = 0x05;
-pub const INFO_END: u8 = 0xF0;
 pub const READ_MAIN: u8 = 0x10;
 pub const READ_FN: u8 = 0x26;
 pub const WRITE_MAIN: u8 = 0x11;

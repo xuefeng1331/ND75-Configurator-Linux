@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::BufReader;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use image::codecs::gif::GifDecoder;
 use image::imageops::{self, FilterType};
@@ -86,6 +86,7 @@ mod tests {
     use super::*;
     use image::codecs::gif::GifEncoder;
     use image::{Delay, Frame, Rgba, RgbaImage};
+    use std::path::PathBuf;
 
     fn temp(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("nd75-pic-{}-{name}", std::process::id()))
