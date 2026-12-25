@@ -2,9 +2,10 @@
 
 mod board;
 mod keys;
+mod lighting;
 mod style;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::widget::{button, canvas, center, column, container, opaque, responsive, row, space, stack, text};
 use iced::{Alignment, Element, Fill, Size, Subscription, Task, clipboard, window};
@@ -14,7 +15,7 @@ use crate::proto::codes::Category;
 use crate::proto::{Action, Layer, LayerId};
 use crate::store::{self, State};
 use crate::worker::{Conn, Job, Reply, Worker};
-use board::Board;
+use board::{Board, Glow};
 use style::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +45,10 @@ pub enum Message {
     Confirm,
     Cancel,
     ResetDone(Result<(), DeviceError>),
+    SetLighting(crate::proto::lighting::Lighting),
+    LightDone(Result<(), DeviceError>),
+    /// Animation tick for the lighting preview.
+    Frame(Instant),
 }
 
 /// A question that needs a yes before something hard to undo.
@@ -75,6 +80,10 @@ struct App {
     dialog: Option<Dialog>,
     /// A write is on its way; Save waits.
     saving: bool,
+    live: lighting::Live,
+    started: Instant,
+    /// Seconds since start, for the lighting preview.
+    t: f32,
 }
 
 const RULE: &str = include_str!("../../assets/70-nd75.rules");
@@ -138,6 +147,9 @@ impl App {
             category: Category::LettersNumbers,
             dialog: None,
             saving: false,
+            live: lighting::Live::default(),
+            started: Instant::now(),
+            t: 0.0,
         };
         let probe = app.ask(Job::Probe);
         (app, probe)
@@ -152,7 +164,25 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick)
+        let probe = iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick);
+        if self.page == Page::Lighting {
+            Subscription::batch([probe, iced::time::every(Duration::from_millis(33)).map(Message::Frame)])
+        } else {
+            probe
+        }
+    }
+
+    fn write_lighting(&self, l: crate::proto::lighting::Lighting) -> Task<Message> {
+        Task::perform(self.worker.request(Job::WriteLighting(l)), |r| match r {
+            Reply::Done(r) => Message::LightDone(r),
+            _ => Message::LightDone(Ok(())),
+        })
+    }
+
+    fn remember(&mut self) {
+        if let Err(e) = store::save(&store::config_dir(), &self.state) {
+            self.notice = Some(format!("Couldn't save the app's settings: {e}"));
+        }
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -276,6 +306,24 @@ impl App {
                     Message::ResetDone,
                 );
             }
+            Message::SetLighting(l) => {
+                self.state.effect = l.effect;
+                self.state.lighting[l.effect as usize] = l;
+                self.remember();
+                // Newest change wins: write now, or after the write in flight.
+                if let Some(l) = self.connected().then(|| self.live.queue(l)).flatten() {
+                    return self.write_lighting(l);
+                }
+            }
+            Message::LightDone(result) => {
+                if let Err(e) = result {
+                    self.notice = Some(format!("Couldn't change the lighting: {e}"));
+                }
+                if let Some(next) = self.live.done() {
+                    return self.write_lighting(next);
+                }
+            }
+            Message::Frame(now) => self.t = (now - self.started).as_secs_f32(),
             Message::ResetDone(result) => {
                 self.saving = false;
                 match result {
@@ -371,6 +419,7 @@ impl App {
     fn center(&self) -> Element<'_, Message> {
         let content: Element<Message> = match self.page {
             Page::Keys => self.keys_center(),
+            Page::Lighting => self.lighting_center(),
             _ => center(text("")).into(),
         };
         container(content).width(Fill).height(Fill).padding(24).into()
@@ -405,9 +454,28 @@ impl App {
         .into()
     }
 
+    fn lighting_center(&self) -> Element<'_, Message> {
+        let light = self.state.lighting[self.state.effect as usize];
+        let t = self.t;
+        responsive(move |space| {
+            let size = board::size_for(board::unit_for(Size::new(space.width, (space.height - 60.0).max(60.0))));
+            center(
+                column![
+                    canvas(Glow { light, t }).width(size.width).height(size.height),
+                    text(lighting::caption(&light)).size(13.5).color(MUTED),
+                ]
+                .spacing(18)
+                .align_x(Alignment::Center),
+            )
+            .into()
+        })
+        .into()
+    }
+
     fn inspector(&self) -> Element<'_, Message> {
         let body: Element<Message> = match self.page {
             Page::Keys => keys::panel(self),
+            Page::Lighting => lighting::panel(self),
             _ => space().into(),
         };
         container(body).width(330).height(Fill).padding(18).style(fill(BAR)).into()
@@ -433,7 +501,8 @@ impl App {
             1 => text("● 1 change not saved").size(13.5).font(MEDIUM).color(AMBER).into(),
             n => text(format!("● {n} changes not saved")).size(13.5).font(MEDIUM).color(AMBER).into(),
         };
-        let notice = text(self.notice.clone().unwrap_or_default()).size(13).color(MUTED);
+        let hint = (self.page == Page::Lighting).then_some("Lighting changes show on the keyboard right away.");
+        let notice = text(self.notice.clone().or(hint.map(String::from)).unwrap_or_default()).size(13).color(MUTED);
         container(
             row![
                 changes,

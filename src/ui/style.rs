@@ -158,3 +158,13 @@ pub fn dialog(_: &Theme) -> container::Style {
         ..Default::default()
     }
 }
+
+/// An effect in the Lighting page's grid.
+pub fn effect_button(on: bool) -> impl Fn(button::Status) -> button::Style {
+    move |status| button::Style {
+        background: Some(lift(if on { SIGNAL } else { PANEL }, status).into()),
+        text_color: if on { ON_SIGNAL } else { MUTED },
+        border: Border { radius: 6.0.into(), ..Default::default() },
+        ..Default::default()
+    }
+}
