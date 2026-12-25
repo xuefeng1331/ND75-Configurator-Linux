@@ -231,6 +231,7 @@ impl App {
 
     /// `config` is where the app's settings live: the real folder, or a temporary one in tests.
     fn new(config: std::path::PathBuf) -> App {
+        let (state, kept) = store::load(&config);
         App {
             worker: Worker::start(),
             page: Page::Keys,
@@ -241,9 +242,9 @@ impl App {
             keyboard: [None, None],
             edit: [None, None],
             selected: vec![],
-            state: store::load(&config),
+            state,
             config,
-            notice: None,
+            notice: kept.map(|p| format!("Your settings file was damaged. It was kept as {} and the app started with fresh settings.", p.display())),
             search: String::new(),
             category: Category::LettersNumbers,
             dialog: None,

@@ -68,10 +68,15 @@ pub fn config_dir() -> PathBuf {
     dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("nd75")
 }
 
-/// Never fails: a missing file gives defaults, an unreadable one is kept aside as state.json.bad.
-pub fn load(dir: &Path) -> State {
+/// Never fails: a missing file gives defaults. Any other problem keeps the file aside under a name not
+/// yet taken (state.json.bad, state.json.bad.2, …), so the next save can't overwrite it, and says where.
+pub fn load(dir: &Path) -> (State, Option<PathBuf>) {
     let path = dir.join("state.json");
-    let Ok(text) = fs::read_to_string(&path) else { return State::default() };
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (State::default(), None),
+        Err(_) => String::new(), // not text, or unreadable: kept aside below
+    };
     match serde_json::from_str::<State>(&text) {
         Ok(mut s) if s.setups.iter().all(|x| x.main.len() == 144 && x.fn_.len() == 144) => {
             // A hand-edited or older file may have the wrong number of effects.
@@ -82,13 +87,17 @@ pub fn load(dir: &Path) -> State {
             if s.effect as usize >= EFFECTS.len() {
                 s.effect = 0;
             }
-            s
+            (s, None)
         }
-        _ => {
-            let _ = fs::rename(&path, dir.join("state.json.bad"));
-            State::default()
-        }
+        _ => (State::default(), keep_aside(dir, &path)),
     }
+}
+
+fn keep_aside(dir: &Path, path: &Path) -> Option<PathBuf> {
+    let name = |n: u32| if n == 1 { "state.json.bad".to_string() } else { format!("state.json.bad.{n}") };
+    let free = (1..).map(|n| dir.join(name(n))).find(|p| !p.exists())?;
+    fs::rename(path, &free).ok()?;
+    Some(free)
 }
 
 pub fn save(dir: &Path, s: &State) -> io::Result<()> {
@@ -181,7 +190,8 @@ mod tests {
 
     #[test]
     fn missing_state_gives_defaults() {
-        let s = load(&temp("missing"));
+        let (s, kept) = load(&temp("missing"));
+        assert_eq!(kept, None);
         assert_eq!(s.lighting.len(), 20);
         for (i, l) in s.lighting.iter().enumerate() {
             assert_eq!(*l, Lighting::default_for(i as u8));
@@ -199,7 +209,7 @@ mod tests {
         s.effect = 7;
         s.macros_written_once = true;
         save(&dir, &s).unwrap();
-        let back = load(&dir);
+        let (back, _) = load(&dir);
         assert_eq!(back.setups[0].name, "Work");
         assert_eq!(back.setups[0].layer(LayerId::Main), main);
         assert_eq!((back.effect, back.macros_written_once), (7, true));
@@ -210,9 +220,29 @@ mod tests {
     fn corrupt_state_is_kept_aside() {
         let dir = temp("corrupt");
         fs::write(dir.join("state.json"), "{not json").unwrap();
-        let s = load(&dir);
+        let (s, kept) = load(&dir);
         assert_eq!(s.lighting.len(), 20);
         assert_eq!(fs::read_to_string(dir.join("state.json.bad")).unwrap(), "{not json");
+        assert_eq!(kept, Some(dir.join("state.json.bad")));
+    }
+
+    #[test]
+    fn a_state_file_that_is_not_text_is_kept_aside_too() {
+        let dir = temp("not-text");
+        fs::write(dir.join("state.json"), [0xFF, 0xFE, 0x00, 0x9F]).unwrap();
+        let (_, kept) = load(&dir);
+        assert_eq!(fs::read(dir.join("state.json.bad")).unwrap(), [0xFF, 0xFE, 0x00, 0x9F]);
+        assert_eq!(kept, Some(dir.join("state.json.bad")));
+    }
+
+    #[test]
+    fn a_second_bad_state_file_does_not_replace_the_first() {
+        let dir = temp("bad-twice");
+        fs::write(dir.join("state.json.bad"), "first").unwrap();
+        fs::write(dir.join("state.json"), "second").unwrap();
+        let (_, kept) = load(&dir);
+        assert_eq!(fs::read_to_string(dir.join("state.json.bad")).unwrap(), "first");
+        assert_eq!(fs::read_to_string(kept.unwrap()).unwrap(), "second");
     }
 
     #[test]
