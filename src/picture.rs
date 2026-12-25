@@ -78,18 +78,57 @@ fn on_black(mut img: RgbaImage) -> RgbaImage {
     img
 }
 
-/// Scale each frame to cover the screen, then crop; `offset` pans the crop from -1 (left/top) to 1 (right/bottom).
-pub fn render(p: &Picture, offset: (f32, f32)) -> (Vec<Vec<u8>>, Vec<u8>) {
-    let frames = p
-        .frames
-        .iter()
-        .map(|f| {
-            let s = scaled(f);
-            let (x, y) = crop_origin(s.dimensions(), offset);
-            imageops::crop_imm(&s, x, y, W as u32, H as u32).to_image().into_raw()
-        })
-        .collect();
-    (frames, delays(p))
+/// The closest zoom: the screen shows a quarter of the picture's covering size each way.
+pub const MAX_ZOOM: f32 = 4.0;
+
+/// Which part of the picture goes on the screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Crop {
+    /// 1 just covers the screen.
+    pub zoom: f32,
+    /// From -1 (left/top) to 1 (right/bottom).
+    pub pan: (f32, f32),
+}
+
+impl Default for Crop {
+    fn default() -> Self {
+        Crop { zoom: 1.0, pan: (0.0, 0.0) }
+    }
+}
+
+/// Screen pixels per picture pixel.
+fn scale((w, h): (u32, u32), c: Crop) -> f32 {
+    (W as f32 / w as f32).max(H as f32 / h as f32) * c.zoom.clamp(1.0, MAX_ZOOM)
+}
+
+/// The part of a `size` picture the screen shows, in picture pixels: x, y, width, height.
+pub fn window(size: (u32, u32), c: Crop) -> (f32, f32, f32, f32) {
+    let (s, (sx, sy)) = (scale(size, c), spare(size, c));
+    let at = |spare: f32, pan: f32| spare / 2.0 * (1.0 + pan.clamp(-1.0, 1.0)) / s;
+    (at(sx, c.pan.0), at(sy, c.pan.1), W as f32 / s, H as f32 / s)
+}
+
+/// How far the crop can move each way, in screen pixels.
+pub fn spare(size: (u32, u32), c: Crop) -> (f32, f32) {
+    let s = scale(size, c);
+    ((size.0 as f32 * s - W as f32).max(0.0), (size.1 as f32 * s - H as f32).max(0.0))
+}
+
+pub fn render(p: &Picture, c: Crop) -> (Vec<Vec<u8>>, Vec<u8>) {
+    (p.frames.iter().map(|f| cut(f, c).into_raw()).collect(), delays(p))
+}
+
+/// Resizes only the part that shows (plus the partly covered edge pixels), so zooming a big GIF stays cheap.
+fn cut(img: &RgbaImage, c: Crop) -> RgbaImage {
+    let (s, (x, y, w, h)) = (scale(img.dimensions(), c), window(img.dimensions(), c));
+    let (x0, y0) = (x.floor(), y.floor());
+    let (x1, y1) = ((x + w).ceil().min(img.width() as f32), (y + h).ceil().min(img.height() as f32));
+    let part = imageops::crop_imm(img, x0 as u32, y0 as u32, ((x1 - x0) as u32).max(1), ((y1 - y0) as u32).max(1));
+    let size = |from: f32, to: f32, least: usize| (((to - from) * s).round() as u32).max(least as u32);
+    let (sw, sh) = (size(x0, x1, W), size(y0, y1, H));
+    let big = imageops::resize(&*part, sw, sh, FilterType::CatmullRom);
+    let at = |from: f32, to: f32, spare: u32| (((to - from) * s).round() as u32).min(spare);
+    imageops::crop_imm(&big, at(x0, x, sw - W as u32), at(y0, y, sh - H as u32), W as u32, H as u32).to_image()
 }
 
 /// Each frame's delay in the screen's 2 ms units.
@@ -105,18 +144,12 @@ pub fn delays(p: &Picture) -> Vec<u8> {
         .collect()
 }
 
-/// A frame scaled to just cover the screen, not cropped yet.
-pub fn scaled(img: &RgbaImage) -> RgbaImage {
-    let (w, h) = (img.width() as f32, img.height() as f32);
-    let scale = (W as f32 / w).max(H as f32 / h);
-    let (sw, sh) = (((w * scale).round() as u32).max(W as u32), ((h * scale).round() as u32).max(H as u32));
-    imageops::resize(img, sw, sh, FilterType::CatmullRom)
-}
-
-/// Where the crop starts in a scaled frame of `size`.
-pub fn crop_origin((sw, sh): (u32, u32), (px, py): (f32, f32)) -> (u32, u32) {
-    let pan = |spare: u32, p: f32| (((spare as f32 / 2.0) * (1.0 + p.clamp(-1.0, 1.0))).round() as u32).min(spare);
-    (pan(sw - W as u32, px), pan(sh - H as u32, py))
+/// A frame for the preview: up to `detail` times the size that just covers the screen, never above its own.
+pub fn preview(img: &RgbaImage, detail: f32) -> RgbaImage {
+    let cover = scale(img.dimensions(), Crop::default());
+    let k = cover * (1.0 / cover).clamp(1.0, detail);
+    let to = |n: u32| ((n as f32 * k).round() as u32).max(1);
+    imageops::resize(img, to(img.width()), to(img.height()), FilterType::CatmullRom)
 }
 
 #[cfg(test)]
@@ -139,7 +172,7 @@ mod tests {
     fn small_png_fills_screen() {
         let path = temp("small.png");
         RgbaImage::from_pixel(10, 10, Rgba([0, 255, 0, 255])).save(&path).unwrap();
-        let (frames, delays) = render(&load(&path).unwrap(), (0.0, 0.0));
+        let (frames, delays) = render(&load(&path).unwrap(), Crop::default());
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].len(), W * H * 4);
         assert_eq!(delays, [0]);
@@ -158,7 +191,7 @@ mod tests {
         exif.extend(b"\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0"); // tag 0x0112 (orientation) = 6: turn right
         jpeg.splice(2..2, exif);
         std::fs::write(&path, jpeg).unwrap();
-        let (frames, _) = render(&load(&path).unwrap(), (0.0, 0.0));
+        let (frames, _) = render(&load(&path).unwrap(), Crop::default());
         std::fs::remove_file(&path).unwrap();
         // Turned right, the stored left half is on top.
         let (top, bottom) = (pixel(&frames[0], W / 2, 20), pixel(&frames[0], W / 2, H - 20));
@@ -170,7 +203,7 @@ mod tests {
     fn transparent_parts_are_black() {
         let path = temp("clear.png");
         RgbaImage::from_fn(W as u32, H as u32, |x, _| Rgba([255, 255, 255, if x < 67 { 0 } else { 128 }])).save(&path).unwrap();
-        let (frames, _) = render(&load(&path).unwrap(), (0.0, 0.0));
+        let (frames, _) = render(&load(&path).unwrap(), Crop::default());
         std::fs::remove_file(&path).unwrap();
         assert_eq!(pixel(&frames[0], 10, 10), [0, 0, 0, 255]);
         assert_eq!(pixel(&frames[0], 120, 10), [128, 128, 128, 255]);
@@ -185,7 +218,7 @@ mod tests {
             enc.encode_frame(Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(100, 1))).unwrap();
         }
         drop(enc);
-        let (frames, _) = render(&load(&path).unwrap(), (0.0, 0.0));
+        let (frames, _) = render(&load(&path).unwrap(), Crop::default());
         std::fs::remove_file(&path).unwrap();
         assert!(frames.iter().all(|f| pixel(f, 60, 100) == [0, 0, 0, 255]));
     }
@@ -196,10 +229,51 @@ mod tests {
         let img = RgbaImage::from_fn(2000, 300, |x, _| if x < 1000 { Rgba([255, 0, 0, 255]) } else { Rgba([0, 0, 255, 255]) });
         img.save(&path).unwrap();
         let p = load(&path).unwrap();
-        let (right, _) = render(&p, (1.0, 0.0));
-        let (left, _) = render(&p, (-1.0, 0.0));
+        let (right, _) = render(&p, Crop { pan: (1.0, 0.0), ..Default::default() });
+        let (left, _) = render(&p, Crop { pan: (-1.0, 0.0), ..Default::default() });
         assert_eq!(pixel(&right[0], W / 2, H / 2), [0, 0, 255, 255]);
         assert_eq!(pixel(&left[0], W / 2, H / 2), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn zoom_shows_a_smaller_part_from_the_middle() {
+        // A 270×480 picture covers the screen exactly at zoom 1; at zoom 2 a quarter of it does.
+        assert_eq!(window((270, 480), Crop::default()), (0.0, 0.0, 270.0, 480.0));
+        assert_eq!(window((270, 480), Crop { zoom: 2.0, pan: (0.0, 0.0) }), (67.5, 120.0, 135.0, 240.0));
+        assert_eq!(window((270, 480), Crop { zoom: 2.0, pan: (1.0, -1.0) }), (135.0, 0.0, 135.0, 240.0));
+    }
+
+    #[test]
+    fn zoom_is_kept_between_whole_picture_and_four_times() {
+        assert_eq!(window((270, 480), Crop { zoom: 0.2, pan: (0.0, 0.0) }).2, 270.0);
+        assert_eq!(window((270, 480), Crop { zoom: 50.0, pan: (0.0, 0.0) }).2, 67.5);
+    }
+
+    /// Moving the crop by one screen pixel moves the sent picture by exactly one pixel.
+    #[test]
+    fn crop_moves_in_whole_screen_pixels() {
+        // Twice as wide as the screen, one colour step per column: column x has red = x.
+        let img = RgbaImage::from_fn(270, 240, |x, _| Rgba([(x % 256) as u8, 0, 0, 255]));
+        let p = Picture { frames: vec![img], delays_ms: vec![0] };
+        assert_eq!(spare((270, 240), Crop::default()), (135.0, 0.0));
+        let first = |px: f32| {
+            let c = Crop { pan: (px / 135.0 * 2.0 - 1.0, 0.0), ..Default::default() };
+            pixel(&render(&p, c).0[0], 0, 100)[0]
+        };
+        assert_eq!([first(0.0), first(1.0), first(40.0), first(135.0)], [0, 1, 40, 135]);
+    }
+
+    #[test]
+    fn a_zoomed_crop_sends_the_middle() {
+        // Blue all round, red in the middle half.
+        let img = RgbaImage::from_fn(270, 480, |x, y| if (68..202).contains(&x) && (120..360).contains(&y) { Rgba([255, 0, 0, 255]) } else { Rgba([0, 0, 255, 255]) });
+        let p = Picture { frames: vec![img], delays_ms: vec![0] };
+        let whole = render(&p, Crop::default()).0;
+        assert_eq!(pixel(&whole[0], 5, 5), [0, 0, 255, 255]);
+        let close = render(&p, Crop { zoom: 2.2, pan: (0.0, 0.0) }).0;
+        assert_eq!(close[0].len(), W * H * 4);
+        assert_eq!(pixel(&close[0], 5, 5), [255, 0, 0, 255]);
+        assert_eq!(pixel(&close[0], W - 5, H - 5), [255, 0, 0, 255]);
     }
 
     fn write_gif(path: &Path, delays_ms: &[u32]) {
@@ -214,7 +288,7 @@ mod tests {
     fn gif_delays() {
         let path = temp("delays.gif");
         write_gif(&path, &[0, 40, 2000]);
-        let (frames, delays) = render(&load(&path).unwrap(), (0.0, 0.0));
+        let (frames, delays) = render(&load(&path).unwrap(), Crop::default());
         assert_eq!(frames.len(), 3);
         assert_eq!(delays, [50, 20, 255]);
     }

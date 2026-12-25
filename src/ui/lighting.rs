@@ -1,10 +1,10 @@
 //! The Lighting page: effect, brightness, speed, colour and direction, sent to the keyboard as you change them.
 
-use iced::widget::{button, canvas, column, container, row, scrollable, slider, space, text, text_input, toggler};
+use iced::widget::{button, canvas, column, container, row, slider, space, text, text_input, toggler};
 use iced::{Alignment, Color, Element, Fill};
 
 use super::style::*;
-use super::{App, Message, color};
+use super::{App, Message, Thumb, color};
 use crate::proto::lighting::{EFFECTS, Lighting, OFF};
 
 /// Live sending with "latest change wins": one write in flight, and only the newest change waiting behind it.
@@ -73,14 +73,8 @@ pub fn panel(app: &App) -> Element<'_, Message> {
         body = body.push(column![label("Speed"), slider(0..=5u8, l.speed, move |v| set(&|n| n.speed = v))].spacing(6));
     }
     if !effect.directions.is_empty() {
-        let ways = row(effect.directions.iter().map(|&(value, name)| {
-            button(text(name).size(13.5).font(MEDIUM))
-                .padding([6, 16])
-                .style(segment(l.direction == value))
-                .on_press(set(&|n| n.direction = value))
-                .into()
-        }));
-        body = body.push(column![label("Direction"), container(ways).padding(3).style(card)].spacing(6));
+        let ways = effect.directions.iter().map(|&(value, name)| (name, Some(set(&|n| n.direction = value))));
+        body = body.push(column![label("Direction"), segments(ways, app.thumb(Thumb::Direction), 68.0)].spacing(6));
     }
     if effect.color {
         body = body.push(toggler(l.multicolor).label("Multicolour").text_size(14).on_toggle(move |m| set(&|n| n.multicolor = m)));
@@ -102,7 +96,7 @@ pub fn panel(app: &App) -> Element<'_, Message> {
                 row![
                     text(name).size(13).color(MUTED).width(14),
                     slider(0..=255u8, l.rgb[i], move |v| set(&|n| n.rgb[i] = v)),
-                    text(l.rgb[i].to_string()).size(13).color(MUTED).width(28),
+                    text(l.rgb[i].to_string()).size(13).width(28).align_x(Alignment::End),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center)
@@ -117,7 +111,7 @@ pub fn panel(app: &App) -> Element<'_, Message> {
                 border: iced::Border { color: LINE, width: 1.0, radius: 7.0.into() },
                 ..Default::default()
             });
-            let code = row![now, text_input("#RRGGBB", &hex).on_input(Message::LightHex).size(14).padding([6, 9]).width(112)].spacing(10).align_y(Alignment::Center);
+            let code = row![now, text_input("#RRGGBB", &hex).on_input(Message::LightHex).size(14).padding([6, 9]).width(112).style(field)].spacing(10).align_y(Alignment::Center);
             body = body.push(
                 column![
                     label("Colour"),
@@ -131,9 +125,9 @@ pub fn panel(app: &App) -> Element<'_, Message> {
         }
     }
     if l.effect == OFF {
-        body = body.push(text("The lights are off. Pick an effect to turn them on.").size(13.5).color(MUTED));
+        body = body.push(prose("The lights are off. Pick an effect to turn them on."));
     }
-    scrollable(body.spacing(14)).direction(thin()).height(Fill).into()
+    scroll(body.spacing(14)).height(Fill).into()
 }
 
 #[cfg(test)]

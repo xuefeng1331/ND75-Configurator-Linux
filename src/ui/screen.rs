@@ -3,22 +3,23 @@
 use std::path::{Path, PathBuf};
 
 use iced::futures::channel::oneshot;
-use iced::widget::canvas::{self, Frame};
+use iced::widget::canvas::{self, Frame, Stroke};
 use iced::widget::image::Handle;
-use iced::widget::{button, canvas as canvas_widget, column, container, image, progress_bar, row, space, text};
-use iced::{Alignment, Element, Event, Fill, Point, Rectangle, Renderer, Size, Theme, mouse};
+use iced::widget::{button, canvas as canvas_widget, column, container, image, progress_bar, row, slider, space, stack, text};
+use iced::{Alignment, Color, Element, Event, Fill, Point, Rectangle, Renderer, Size, Theme, Vector, mouse};
 
 use super::style::*;
 use super::{App, Message};
-use crate::picture::{self, Picture};
+use crate::picture::{self, Crop, MAX_ZOOM, Picture};
 use crate::proto::screen::{CHUNK, H, W, screen_chunks};
 
 /// A picture opened for the screen.
 pub struct Loaded {
     pub name: String,
     pub picture: Picture,
-    /// Each frame scaled to cover the screen, for the preview.
-    pub scaled: Vec<Handle>,
+    /// Each whole frame, scaled down for the preview.
+    pub frames: Vec<Handle>,
+    /// The picture's own size.
     pub size: (u32, u32),
     /// In the screen's 2 ms units.
     pub delays: Vec<u8>,
@@ -32,10 +33,10 @@ impl std::fmt::Debug for Loaded {
 
 pub fn open(path: &Path, name: String) -> Result<Loaded, String> {
     let picture = picture::load(path)?;
-    let scaled: Vec<_> = picture.frames.iter().map(picture::scaled).collect();
-    let size = scaled[0].dimensions();
-    let scaled = scaled.into_iter().map(|s| Handle::from_rgba(s.width(), s.height(), s.into_raw())).collect();
-    Ok(Loaded { name, delays: picture::delays(&picture), picture, scaled, size })
+    // One still can afford more detail than up to 60 frames.
+    let detail = if picture.frames.len() == 1 { 3.0 } else { 1.5 };
+    let frames = picture.frames.iter().map(|f| picture::preview(f, detail)).map(|s| Handle::from_rgba(s.width(), s.height(), s.into_raw())).collect();
+    Ok(Loaded { name, delays: picture::delays(&picture), size: picture.frames[0].dimensions(), picture, frames })
 }
 
 /// The website's own screen GIF, copied here at install.
@@ -52,8 +53,8 @@ pub async fn in_background<T: Send + 'static>(work: impl FnOnce() -> T + Send + 
     rx.await.ok()
 }
 
-pub fn chunks(p: &Picture, offset: (f32, f32)) -> Vec<Box<[u8; CHUNK]>> {
-    let (frames, delays) = picture::render(p, offset);
+pub fn chunks(p: &Picture, crop: Crop) -> Vec<Box<[u8; CHUNK]>> {
+    let (frames, delays) = picture::render(p, crop);
     screen_chunks(&frames, &delays)
 }
 
@@ -78,39 +79,59 @@ pub fn frame_at(delays: &[u8], ms: u64) -> usize {
     0
 }
 
-/// The preview: the scaled frame behind a 135×240 window; dragging moves the crop.
-struct Preview {
+/// The pan that puts the crop `px` screen pixels from the left or top, out of `spare`.
+fn pan_at(px: f32, spare: f32) -> f32 {
+    if spare > 0.0 { (px / spare * 2.0 - 1.0).clamp(-1.0, 1.0) } else { 0.0 }
+}
+
+/// How far from the left or top the crop is, in whole screen pixels.
+fn px_at(pan: f32, spare: f32) -> f32 {
+    ((1.0 + pan) / 2.0 * spare).round()
+}
+
+/// How opaque the picture is outside the screen's frame.
+const OUTSIDE: f32 = 0.28;
+
+/// Where the screen's frame sits on the stage, and how big one screen pixel is there.
+fn frame_on(stage: Size) -> (Rectangle, f32) {
+    let k = ((stage.height - 40.0) / H as f32).min((stage.width - 40.0) / W as f32).clamp(1.0, 2.5);
+    let size = Size::new((W as f32 * k).round(), (H as f32 * k).round());
+    (Rectangle::new(Point::new(((stage.width - size.width) / 2.0).round(), ((stage.height - size.height) / 2.0).round()), size), k)
+}
+
+/// The whole picture, see-through where the screen won't show it. Dragging moves it, the wheel zooms.
+struct Stage {
     frame: Handle,
     size: (u32, u32),
-    offset: (f32, f32),
+    crop: Crop,
 }
 
-impl Preview {
-    fn spare(&self) -> (f32, f32) {
-        ((self.size.0 as usize - W) as f32, (self.size.1 as usize - H) as f32)
-    }
-}
-
-impl canvas::Program<Message> for Preview {
-    type State = Option<(Point, (f32, f32))>;
+impl canvas::Program<Message> for Stage {
+    /// Where a drag began, and the crop then.
+    type State = Option<(Point, Crop)>;
 
     fn update(&self, drag: &mut Self::State, event: &Event, b: Rectangle, cursor: mouse::Cursor) -> Option<canvas::Action<Message>> {
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                let at = cursor.position_in(b)?;
-                *drag = Some((at, self.offset));
+                *drag = Some((cursor.position_in(b)?, self.crop));
                 Some(canvas::Action::capture())
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 let (from, start) = (*drag)?;
-                let at = cursor.position_from(b.position())?;
-                let (sx, sy) = self.spare();
+                let moved = (cursor.position_from(b.position())? - from) * (1.0 / frame_on(b.size()).1);
+                let (sx, sy) = picture::spare(self.size, start);
                 // Dragging the picture right shows more of its left side.
-                let pan = |spare: f32, start: f32, moved: f32| if spare > 0.0 { (start - moved / (spare / 2.0)).clamp(-1.0, 1.0) } else { 0.0 };
-                Some(canvas::Action::publish(Message::Pan((pan(sx, start.0, at.x - from.x), pan(sy, start.1, at.y - from.y)))))
+                let pan = |spare: f32, start: f32, moved: f32| pan_at(px_at(start, spare) - moved.round(), spare);
+                Some(canvas::Action::publish(Message::Crop(Crop { pan: (pan(sx, start.pan.0, moved.x), pan(sy, start.pan.1, moved.y)), ..start })))
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                drag.take().map(|_| canvas::Action::capture())
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => drag.take().map(|_| canvas::Action::capture()),
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(b) => {
+                let lines = match delta {
+                    mouse::ScrollDelta::Lines { y, .. } => *y,
+                    mouse::ScrollDelta::Pixels { y, .. } => y / 40.0,
+                };
+                let zoom = (self.crop.zoom * 1.08_f32.powf(lines)).clamp(1.0, MAX_ZOOM);
+                Some(canvas::Action::publish(Message::Crop(Crop { zoom, ..self.crop })).and_capture())
             }
             _ => None,
         }
@@ -118,15 +139,20 @@ impl canvas::Program<Message> for Preview {
 
     fn draw(&self, _: &Self::State, renderer: &Renderer, _: &Theme, b: Rectangle, _: mouse::Cursor) -> Vec<canvas::Geometry> {
         let mut f = Frame::new(renderer, b.size());
-        let (x, y) = picture::crop_origin(self.size, self.offset);
-        let whole = Rectangle::new(Point::new(-(x as f32), -(y as f32)), Size::new(self.size.0 as f32, self.size.1 as f32));
-        f.with_clip(Rectangle::new(Point::ORIGIN, b.size()), |f| f.draw_image(whole, &self.frame));
+        let (at, k) = frame_on(b.size());
+        let (x, y, w, _) = picture::window(self.size, self.crop);
+        // Stage pixels per picture pixel.
+        let s = W as f32 * k / w;
+        let whole = Rectangle::new(at.position() - Vector::new(x * s, y * s), Size::new(self.size.0 as f32 * s, self.size.1 as f32 * s));
+        let faint = canvas::Image::new(self.frame.clone()).opacity(OUTSIDE);
+        f.with_clip(Rectangle::new(Point::ORIGIN, b.size()), |f| f.draw_image(whole, faint));
+        f.with_clip(at, |f| f.draw_image(whole, &self.frame));
         vec![f.into_geometry()]
     }
 
     fn mouse_interaction(&self, drag: &Self::State, b: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
-        let (sx, sy) = self.spare();
-        match (drag, sx + sy > 0.0 && cursor.is_over(b)) {
+        let (sx, sy) = picture::spare(self.size, self.crop);
+        match (drag, sx + sy >= 1.0 && cursor.is_over(b)) {
             (Some(_), _) => mouse::Interaction::Grabbing,
             (None, true) => mouse::Interaction::Grab,
             _ => mouse::Interaction::default(),
@@ -134,38 +160,110 @@ impl canvas::Program<Message> for Preview {
     }
 }
 
-pub fn center(app: &App) -> Element<'_, Message> {
-    let screen: Element<Message> = match &app.screen {
-        Some(p) => {
-            let i = frame_at(&p.delays, (app.t * 1000.0) as u64);
-            canvas_widget(Preview { frame: p.scaled[i].clone(), size: p.size, offset: app.screen_offset }).width(W as f32).height(H as f32).into()
+/// The screen's outline, in a layer of its own: a canvas draws its lines under its pictures.
+struct Outline {
+    /// The screen's fill while there is no picture: 0 for off, up to 1 while one is opening.
+    blank: Option<f32>,
+}
+
+impl canvas::Program<Message> for Outline {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, b: Rectangle, _: mouse::Cursor) -> Vec<canvas::Geometry> {
+        let mut f = Frame::new(renderer, b.size());
+        let (at, _) = frame_on(b.size());
+        if let Some(glow) = self.blank {
+            f.fill_rectangle(at.position(), at.size(), super::color::mix(BEZEL, SEG_ON, glow));
         }
-        None => container(text("No picture chosen").size(13).color(MUTED)).center(Fill).width(W as f32).height(H as f32).into(),
+        let edge = |grow: f32, color, width| (canvas::Path::rectangle(at.position() - Vector::new(grow, grow), Size::new(at.width + 2.0 * grow, at.height + 2.0 * grow)), Stroke::default().with_color(color).with_width(width));
+        // A dark line outside a light one shows on any picture.
+        for (path, stroke) in [edge(2.5, Color::from_rgba(0.0, 0.0, 0.0, 0.55), 1.0), edge(1.0, TEXT, 2.0)] {
+            f.stroke(&path, stroke);
+        }
+        vec![f.into_geometry()]
+    }
+}
+
+/// The three sliders' height, and the gap over them.
+const CONTROLS: f32 = 3.0 * 26.0 + 2.0 * 4.0;
+const GAP: f32 = 14.0;
+
+pub fn center(app: &App) -> Element<'_, Message> {
+    let filled = |c| canvas_widget(c).width(Fill).height(Fill);
+    let Some(p) = &app.screen else {
+        let opening = app.screen_loading.is_some();
+        // A slow pulse where the picture is about to be.
+        let blank = Some(if opening { 0.35 + 0.25 * (app.t * 4.0).sin() } else { 0.0 });
+        let words: Element<Message> = if opening {
+            space().into()
+        } else {
+            column![
+                text("No picture yet").size(16).font(SEMIBOLD),
+                text("PNG, JPEG or GIF,\nup to 5\u{a0}MB").size(13).line_height(1.45).color(MUTED).align_x(Alignment::Center),
+                space().height(6),
+                button(text("Choose picture…").size(13.5).font(SEMIBOLD)).style(primary).padding([8, 14]).on_press_maybe(app.sending.is_none().then_some(Message::ChoosePicture)),
+            ]
+            .spacing(6)
+            .align_x(Alignment::Center)
+            .into()
+        };
+        let stage = container(stack![canvas_widget(Outline { blank }).width(Fill).height(Fill), container(words).center(Fill)]).padding(1).style(well).width(Fill).height(Fill);
+        // The sliders' place is kept, so the frame doesn't change size when a picture opens.
+        return column![stage, space().height(CONTROLS)].spacing(GAP).into();
     };
-    let bezel = container(screen).padding(8).style(|_| container::Style {
-        background: Some(BEZEL.into()),
-        border: iced::Border { color: LINE, width: 1.0, radius: 10.0.into() },
-        ..Default::default()
-    });
-    let mut page = column![bezel].spacing(18).align_x(Alignment::Center);
-    if let Some(p) = app.screen.as_ref().filter(|p| p.scaled.len() > 1) {
-        let now = frame_at(&p.delays, (app.t * 1000.0) as u64);
+    let now = frame_at(&p.delays, (app.t * 1000.0) as u64);
+    let crop = app.screen_crop;
+    let stage = container(stack![filled(Stage { frame: p.frames[now].clone(), size: p.size, crop }), canvas_widget(Outline { blank: None }).width(Fill).height(Fill)])
+        .padding(1)
+        .style(well)
+        .width(Fill)
+        .height(Fill);
+    let mut page = column![stage].spacing(GAP).align_x(Alignment::Center);
+    if p.frames.len() > 1 {
         let thumb = |i: usize, h: &Handle| -> Element<Message> {
             let on = i == now;
-            container(image(h.clone()).width(27).height(48).content_fit(iced::ContentFit::Cover))
+            container(image(h.clone()).width(24).height(42).content_fit(iced::ContentFit::Cover))
                 .padding(2)
-                .style(move |_| container::Style { border: iced::Border { color: if on { SIGNAL } else { LINE }, width: 1.0, radius: 3.0.into() }, ..Default::default() })
+                .style(move |_| container::Style { border: iced::Border { color: if on { SIGNAL } else { Color::TRANSPARENT }, width: 2.0, radius: 3.0.into() }, ..Default::default() })
                 .into()
         };
-        page = page.push(container(row(p.scaled.iter().enumerate().map(|(i, h)| thumb(i, h))).spacing(4).wrap()).max_width(560));
+        page = page.push(scroll_across(row(p.frames.iter().enumerate().map(|(i, h)| thumb(i, h))).spacing(3)));
     }
-    let hint = match &app.screen {
-        Some(p) if p.size != (W as u32, H as u32) => "Drag the picture to choose which part shows.",
-        Some(_) => "",
-        None => "The keyboard can't send its current picture back, so the preview starts empty.",
+
+    // Whole screen pixels, so one step moves the crop by exactly one.
+    let (sx, sy) = picture::spare(p.size, crop);
+    let along = |name: &'static str, pan: f32, spare: f32, set: fn(&mut Crop, f32)| {
+        let (px, last) = (px_at(pan, spare), spare.round());
+        let bar: Element<Message> = if last < 1.0 {
+            // Nothing to move this way.
+            container(container(space()).width(Fill).height(4).style(|_| container::Style { background: Some(PANEL.into()), border: iced::Border { radius: 2.0.into(), ..Default::default() }, ..Default::default() })).center_y(22).into()
+        } else {
+            slider(0.0..=last, px, move |v| {
+                let mut c = crop;
+                set(&mut c, pan_at(v, last));
+                Message::Crop(c)
+            })
+            .step(1.0_f32)
+            .height(22)
+            .into()
+        };
+        control(name, bar, format!("{px:.0} px"))
     };
-    page = page.push(text(hint).size(13.5).color(MUTED));
-    container(page).center(Fill).into()
+    let zoom = slider(1.0..=MAX_ZOOM, crop.zoom, move |zoom| Message::Crop(Crop { zoom, ..crop })).step(0.01_f32).height(22);
+    let controls = column![
+        along("Left / right", crop.pan.0, sx, |c, v| c.pan.0 = v),
+        along("Up / down", crop.pan.1, sy, |c, v| c.pan.1 = v),
+        control("Zoom", zoom.into(), format!("{:.0}%", crop.zoom * 100.0)),
+    ]
+    .spacing(4)
+    .height(CONTROLS)
+    .max_width(520);
+    page.push(controls).into()
+}
+
+/// A named slider with its value in a column of its own.
+fn control<'a>(name: &'a str, bar: Element<'a, Message>, value: String) -> Element<'a, Message> {
+    row![text(name).size(13.5).color(MUTED).width(84), container(bar).width(Fill), text(value).size(13.5).width(56).align_x(Alignment::End)].spacing(12).height(26).align_y(Alignment::Center).into()
 }
 
 fn label<'a>(name: &'a str) -> Element<'a, Message> {
@@ -177,43 +275,44 @@ pub fn panel(app: &App) -> Element<'_, Message> {
     let about: Element<Message> = match &app.screen {
         Some(p) => column![
             text(&p.name).size(15).font(MEDIUM),
-            text(if p.scaled.len() > 1 { format!("{} frames", p.scaled.len()) } else { "Still picture".into() }).size(13).color(MUTED),
+            text(format!("{}, {} × {} px", if p.frames.len() > 1 { format!("{} frames", p.frames.len()) } else { "Still picture".into() }, p.size.0, p.size.1)).size(13).color(MUTED),
         ]
-        .spacing(2)
+        .spacing(3)
         .into(),
-        None => text(app.screen_loading.unwrap_or("Choose a PNG, JPEG or GIF up to 5 MB.")).size(13.5).color(MUTED).into(),
+        None => prose(app.screen_loading.unwrap_or("The keyboard can't send back the picture it shows now, so the preview starts empty.")).into(),
     };
+    let small = |name: &'static str, on: Option<Message>| button(text(name).size(13.5)).style(plain).padding([7, 14]).on_press_maybe(on);
     let pick = row![
-        button(text("Choose picture…").size(13.5)).style(plain).padding([6, 12]).on_press_maybe(idle.then_some(Message::ChoosePicture)),
-        button(text("Original picture").size(13.5)).style(plain).padding([6, 12]).on_press_maybe((idle && original().is_some()).then_some(Message::OriginalPicture)),
+        small("Choose picture…", idle.then_some(Message::ChoosePicture)),
+        small("Original picture", (idle && original().is_some()).then_some(Message::OriginalPicture)),
     ]
     .spacing(8);
-    let mut body = column![label("Picture"), about, pick].spacing(10);
-    if let Some(e) = &app.screen_error {
-        body = body.push(text(e).size(13.5).color(DANGER));
-    }
-    body = body.push(space().height(6));
-    match app.sending {
+    // The progress bar takes the button's place at the same height.
+    let send: Element<Message> = match app.sending {
         Some(total) => {
             let sent = (app.worker.progress.load(std::sync::atomic::Ordering::Relaxed) as usize).min(total);
-            body = body.push(column![
-                progress_bar(0.0..=total as f32, sent as f32).girth(6),
-                text(format!("Sending… {sent} of {total}")).size(13).color(MUTED),
-            ]
-            .spacing(6));
+            column![progress_bar(0.0..=total as f32, sent as f32).girth(6), text(format!("Sending {sent} of {total}")).size(13).color(MUTED)].spacing(7).into()
         }
         None => {
             let ready = idle && app.screen.is_some() && app.connected() && !app.saving;
-            body = body.push(button(text("Send to keyboard").size(14).font(MEDIUM)).style(primary).padding([8, 16]).on_press_maybe(ready.then_some(Message::SendPicture)));
+            button(text("Send to keyboard").size(14).font(SEMIBOLD)).style(primary).padding([8, 18]).on_press_maybe(ready.then_some(Message::SendPicture)).into()
         }
-    }
-    body = body.push(text("Sending replaces the picture on the keyboard, which can't be read back. Original picture brings back the one it came with.").size(13).color(MUTED));
-    body = body.push(space().height(14));
-    body = body.push(label("Clock"));
-    body = body.push(text("Sets the keyboard's clock to this computer's time.").size(13.5).color(MUTED));
-    body = body.push(button(text("Sync clock").size(13.5)).style(plain).padding([6, 12]).on_press_maybe((app.sending.is_none() && app.connected()).then_some(Message::SyncClock)));
-    iced::widget::scrollable(body.spacing(10)).direction(thin()).height(Fill).into()
+    };
+    let body = column![
+        label("Picture"),
+        about,
+        pick,
+        space().height(6),
+        container(send).height(36).align_y(Alignment::Center),
+        prose("Sending replaces the picture on the keyboard. Original picture brings back the one it came with."),
+        space().height(14),
+        label("Clock"),
+        prose("Sets the keyboard's clock to this computer's time."),
+        small("Sync clock", (app.sending.is_none() && app.connected()).then_some(Message::SyncClock)),
+    ];
+    scroll(body.spacing(10)).height(Fill).into()
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,8 +321,25 @@ mod tests {
     #[test]
     fn upload_job_has_expected_chunk_count() {
         let p = Picture { frames: vec![RgbaImage::from_pixel(10, 10, Rgba([0, 0, 0, 255]))], delays_ms: vec![0] };
-        assert_eq!(chunks(&p, (0.0, 0.0)).len(), 16);
+        assert_eq!(chunks(&p, Crop::default()).len(), 16);
         assert_eq!(chunk_count(1), 16);
+    }
+
+    #[test]
+    fn the_sliders_move_in_whole_pixels_and_come_back_to_the_same_place() {
+        for px in 0..=291 {
+            assert_eq!(px_at(pan_at(px as f32, 291.0), 291.0), px as f32);
+        }
+        assert_eq!(pan_at(5.0, 0.0), 0.0);
+        assert_eq!(px_at(0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn the_frame_is_centred_and_never_smaller_than_the_real_screen() {
+        let (at, k) = frame_on(Size::new(680.0, 368.0));
+        assert_eq!(k, 328.0 / 240.0);
+        assert!((at.center_x() - 340.0).abs() <= 0.5 && (at.center_y() - 184.0).abs() <= 0.5);
+        assert_eq!(frame_on(Size::new(680.0, 200.0)).1, 1.0);
     }
 
     #[test]

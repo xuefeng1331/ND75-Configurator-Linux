@@ -1,6 +1,6 @@
 //! The Keys page's right panel: what the selected keys do, and the picker that changes it.
 
-use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
+use iced::widget::{button, column, container, row, space, text, text_input};
 use iced::{Alignment, Element, Fill};
 
 use super::style::*;
@@ -53,10 +53,10 @@ pub fn panel(app: &App) -> Element<'_, Message> {
     let names: Vec<String> = app.state.macros.iter().map(|m| m.name.clone()).collect();
     let keys: Vec<&PhysKey> = app.selected.iter().map(|&i| &KEYS[i]).collect();
     let layer_name = if id == LayerId::Main { "Main layer" } else { "Fn layer" };
-    let reset = button(text("Reset keyboard…").size(13.5)).style(plain).padding([6, 14]).on_press(Message::AskReset);
+    let reset = button(text("Reset keyboard…").size(13.5)).style(plain).padding([7, 14]).on_press(Message::AskReset);
 
     if keys.is_empty() {
-        return column![text("Click a key to change what it does.").size(13.5).color(MUTED), space().height(Fill), reset].spacing(14).into();
+        return column![prose("Click a key to change what it does."), space().height(Fill), reset].spacing(14).into();
     }
     let title = match keys.as_slice() {
         [k] => format!("{} key", name(k)),
@@ -126,7 +126,7 @@ pub fn panel(app: &App) -> Element<'_, Message> {
     };
     let list: Element<Message> = if offered.is_empty() {
         let why = if query.is_empty() { "No macros yet. Make one on the Macros page." } else { "Nothing matches. Try another word." };
-        text(why).size(13.5).color(MUTED).into()
+        container(prose(why)).padding([8, 12]).into()
     } else {
         let rows = offered.into_iter().map(|(text_label, action)| {
             // Where else this action sits, among keys changed on this layer.
@@ -146,7 +146,7 @@ pub fn panel(app: &App) -> Element<'_, Message> {
             .on_press(Message::Pick(action))
             .into()
         });
-        scrollable(column(rows).spacing(1)).direction(thin()).height(Fill).into()
+        scroll(column(rows).spacing(1)).height(Fill).into()
     };
 
     column![heading, now_card, search, chips, container(list).height(Fill).padding(1).style(card), reset].spacing(14).into()

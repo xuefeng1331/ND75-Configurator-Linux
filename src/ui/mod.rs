@@ -7,19 +7,22 @@ mod keys;
 mod lighting;
 mod macros;
 mod style;
+mod toast;
 
 use std::time::{Duration, Instant};
 
+use iced::animation::Easing;
 use iced::widget::{button, canvas, center, column, container, opaque, pick_list, responsive, row, space, stack, text, text_input};
-use iced::{Alignment, Element, Fill, Size, Subscription, Task, clipboard, window};
+use iced::{Alignment, Animation, Element, Fill, Size, Subscription, Task, clipboard, window};
 
 use crate::device::DeviceError;
 use crate::proto::codes::Category;
 use crate::proto::{Action, Layer, LayerId};
 use crate::store::{self, State};
 use crate::worker::{Conn, Job, Reply, Worker};
-use board::{Board, Glow};
+use board::{Blank, Board, Glow};
 use style::*;
+use toast::{Kind, Toasts};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -75,7 +78,7 @@ pub enum Message {
     OriginalPicture,
     /// None when the file dialog was closed without a choice.
     PictureLoaded(Option<Result<std::sync::Arc<screen::Loaded>, String>>),
-    Pan((f32, f32)),
+    Crop(crate::picture::Crop),
     SendPicture,
     PictureSent(Result<(), DeviceError>),
     SyncClock,
@@ -83,8 +86,19 @@ pub enum Message {
     DragStart(usize),
     DragOver(usize),
     DragEnd,
-    AddKey(u8),
-    AddEvent(bool),
+    /// The + under a macro's keys, and the popup it opens.
+    AdderOpen,
+    AdderClose,
+    AdderSearch(String),
+    AdderChoose(usize),
+    /// Up or down the keys found.
+    AdderStep(i32),
+    /// Key down (true) or Key up.
+    AdderWay(bool),
+    AddEvent,
+    /// The pointer came onto a message, or left it.
+    ToastHold(u64, bool),
+    ToastDismiss(u64),
     LightHex(String),
     LoadSetup(String),
     /// Show the name field for "Save as…".
@@ -118,6 +132,15 @@ struct Dialog {
     then: Message,
 }
 
+/// The two-way switches whose thumb slides, by their place in `App::thumbs`.
+#[derive(Clone, Copy)]
+enum Thumb {
+    Layer,
+    Delay,
+    Way,
+    Direction,
+}
+
 struct App {
     worker: Worker,
     page: Page,
@@ -133,7 +156,14 @@ struct App {
     /// Indices into KEYS.
     selected: Vec<usize>,
     state: State,
-    notice: Option<String>,
+    toasts: Toasts,
+    /// Pages whose hint has been shown.
+    hinted: Vec<Page>,
+    /// The time the window is drawn for.
+    now: Instant,
+    thumbs: [Animation<f32>; 4],
+    /// The first look for the keyboard is done.
+    looked: bool,
     search: String,
     category: Category,
     dialog: Option<Dialog>,
@@ -143,24 +173,22 @@ struct App {
     started: Instant,
     /// Seconds since start, for the lighting preview.
     t: f32,
-    macro_sel: usize,
+    /// The macro that is open; none until one is clicked.
+    macro_sel: Option<usize>,
     recording: bool,
     last_key: Option<Instant>,
-    macro_note: Option<&'static str>,
     /// A number field being typed in: (field, text).
     draft: Option<(usize, String)>,
     /// The macros a save in flight is writing.
     writing_macros: Option<Vec<crate::proto::macros::Macro>>,
     /// The event being dragged to a new place.
     drag: Option<usize>,
-    /// The key the "Add key down / up" buttons add.
-    add_key: u8,
+    /// The + popup, while it is open.
+    adder: Option<macros::Adder>,
     screen: Option<std::sync::Arc<screen::Loaded>>,
-    /// Where the crop sits, -1..1 each way.
-    screen_offset: (f32, f32),
+    screen_crop: crate::picture::Crop,
     /// "Opening…" while a picture is being read.
     screen_loading: Option<&'static str>,
-    screen_error: Option<String>,
     /// Chunks in the picture being sent.
     sending: Option<usize>,
     /// The saved setup last loaded or saved, into state.setups.
@@ -241,6 +269,11 @@ impl App {
     /// `config` is where the app's settings live: the real folder, or a temporary one in tests.
     fn new(config: std::path::PathBuf) -> App {
         let (state, kept) = store::load(&config);
+        let mut toasts = Toasts::default();
+        if let Some(p) = kept {
+            toasts.push(Kind::Warning, format!("Your settings file was damaged. It was kept as {} and the app started with fresh settings.", p.display()));
+        }
+        let now = Instant::now();
         App {
             worker: Worker::start(),
             page: Page::Keys,
@@ -253,26 +286,28 @@ impl App {
             selected: vec![],
             state,
             config,
-            notice: kept.map(|p| format!("Your settings file was damaged. It was kept as {} and the app started with fresh settings.", p.display())),
+            toasts,
+            hinted: vec![],
+            now,
+            thumbs: std::array::from_fn(|_| Animation::new(0.0).duration(Duration::from_millis(160)).easing(Easing::EaseOutCubic)),
+            looked: false,
             search: String::new(),
             category: Category::LettersNumbers,
             dialog: None,
             saving: false,
             live: lighting::Live::default(),
-            started: Instant::now(),
+            started: now,
             t: 0.0,
-            macro_sel: 0,
+            macro_sel: None,
             recording: false,
             last_key: None,
-            macro_note: None,
             draft: None,
             writing_macros: None,
             drag: None,
-            add_key: 0x04,
+            adder: None,
             screen: None,
-            screen_offset: (0.0, 0.0),
+            screen_crop: Default::default(),
             screen_loading: None,
-            screen_error: None,
             sending: None,
             setup_sel: None,
             naming: None,
@@ -293,6 +328,24 @@ impl App {
         if matches!(self.page, Page::Lighting | Page::Screen) {
             subs.push(iced::time::every(Duration::from_millis(33)).map(Message::Frame));
         }
+        // Every frame while something slides; now and then while messages only wait for their time.
+        if self.toasts.moving(self.now) || self.thumbs.iter().any(|t| t.is_animating(self.now)) || self.adder.as_ref().is_some_and(|a| a.open.is_animating(self.now)) {
+            subs.push(window::frames().map(Message::Frame));
+        } else if !self.toasts.is_empty() {
+            subs.push(iced::time::every(Duration::from_millis(100)).map(Message::Frame));
+        }
+        if self.adder.is_some() {
+            use iced::keyboard::key::Named;
+            subs.push(iced::event::listen_with(|e, _, _| match e {
+                iced::Event::Keyboard(Key::KeyPressed { key: iced::keyboard::Key::Named(k), .. }) => match k {
+                    Named::ArrowUp => Some(Message::AdderStep(-1)),
+                    Named::ArrowDown => Some(Message::AdderStep(1)),
+                    Named::Escape => Some(Message::AdderClose),
+                    _ => None,
+                },
+                _ => None,
+            }));
+        }
         if self.drag.is_some() {
             subs.push(iced::event::listen_with(|e, _, _| match e {
                 iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Message::DragEnd),
@@ -309,8 +362,40 @@ impl App {
         Subscription::batch(subs)
     }
 
+    /// The open macro.
     fn macro_at(&self) -> Option<usize> {
-        (!self.state.macros.is_empty()).then(|| self.macro_sel.min(self.state.macros.len() - 1))
+        self.macro_sel.filter(|&i| i < self.state.macros.len())
+    }
+
+    /// Where a switch's thumb is now, in segments.
+    fn thumb(&self, which: Thumb) -> f32 {
+        self.thumbs[which as usize].interpolate_with(|at| at, self.now)
+    }
+
+    /// Sends every switch's thumb to the choice that holds now; one already on its way turns round from where it is.
+    fn settle(&mut self) {
+        let open = self.macro_at().map(|i| &self.state.macros[i]);
+        let light = self.state.lighting[self.state.effect as usize];
+        let direction = crate::proto::lighting::EFFECTS[light.effect as usize].directions.iter().position(|d| d.0 == light.direction);
+        let up = open.zip(self.adder.as_ref()).is_some_and(|(m, a)| !a.down(&m.events));
+        let to = [index(self.layer), usize::from(open.is_some_and(|m| m.even.is_some())), usize::from(up), direction.unwrap_or(0)];
+        for (thumb, to) in self.thumbs.iter_mut().zip(to) {
+            if thumb.value() != to as f32 {
+                thumb.go_mut(to as f32, self.now);
+            }
+        }
+    }
+
+    /// Opens a macro, or none.
+    fn open_macro(&mut self, i: Option<usize>) {
+        (self.macro_sel, self.draft, self.drag, self.adder) = (i, None, None, None);
+    }
+
+    /// Says so if the open macro would leave a key held down.
+    fn warn_stuck(&mut self) {
+        if let Some(w) = self.macro_at().and_then(|i| macros::stuck_warning(&self.state.macros[i])) {
+            self.toasts.push(Kind::Warning, w);
+        }
     }
 
     /// Key slots that differ from the keyboard, plus one if the macros do.
@@ -370,10 +455,11 @@ impl App {
     fn load_setup(&mut self, s: &store::Setup, how: &str) {
         self.edit = setup_layers(s, &self.keyboard);
         self.state.macros = s.macros.clone();
-        (self.macro_sel, self.recording, self.draft, self.drag) = (0, false, None, None);
+        self.recording = false;
+        self.open_macro(None);
         self.selected.clear();
         let next = if self.changes() == 0 { "It matches the keyboard." } else { "Press Save to keyboard to use it." };
-        self.notice = Some(format!("{how} \u{201c}{}\u{201d}. {next}", s.name));
+        self.toasts.push(Kind::Good, format!("{how} \u{201c}{}\u{201d}. {next}", s.name));
         self.remember();
     }
 
@@ -400,15 +486,23 @@ impl App {
         Some(store::Setup::new(name, main, fn_, self.state.macros.clone()))
     }
 
-    /// Writes the settings file. On failure the status bar says so, replacing any success message
-    /// set just before, so set those first.
-    fn remember(&mut self) {
-        if let Err(e) = store::save(&self.config, &self.state) {
-            self.notice = Some(format!("Couldn't save the app's settings: {e}"));
+    /// Writes the settings file and says so if that fails. True if it worked.
+    fn remember(&mut self) -> bool {
+        let saved = store::save(&self.config, &self.state);
+        if let Err(e) = &saved {
+            self.toasts.push(Kind::Error, format!("Couldn't save the app's settings: {e}"));
         }
+        saved.is_ok()
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        self.now = Instant::now();
+        let task = self.handle(message);
+        self.settle();
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tick if !self.probing => {
                 self.probing = true;
@@ -416,7 +510,7 @@ impl App {
             }
             Message::Tick => {}
             Message::Reply(Reply::Status(conn)) => {
-                self.probing = false;
+                (self.probing, self.looked) = (false, true);
                 let fresh = !self.connected() && matches!(conn, Conn::Connected { .. });
                 self.conn = conn;
                 if fresh {
@@ -439,7 +533,7 @@ impl App {
                         Err(e) => {
                             self.keyboard[i] = None;
                             self.note_lost(&e);
-                            self.notice = Some(format!("Couldn't read the {}: {e}", if i == 0 { "main layer" } else { "Fn layer" }));
+                            self.toasts.push(Kind::Error, format!("Couldn't read the {}: {e}", if i == 0 { "main layer" } else { "Fn layer" }));
                         }
                     }
                 }
@@ -478,6 +572,17 @@ impl App {
                     self.stop_recording();
                 }
                 self.page = p;
+                self.adder = None;
+                let hint = match p {
+                    Page::Keys => None,
+                    Page::Lighting => Some("Lighting changes show on the keyboard right away."),
+                    Page::Macros => Some("Macros go to the keyboard when you press Save to keyboard."),
+                    Page::Screen => Some("The picture goes to the keyboard when you press Send to keyboard."),
+                };
+                if let Some(hint) = hint.filter(|_| !self.hinted.contains(&p)) {
+                    self.hinted.push(p);
+                    self.toasts.push(Kind::Info, hint);
+                }
             }
             Message::Layer(id) => self.layer = id,
             Message::KeyClicked { key, add } => {
@@ -509,8 +614,7 @@ impl App {
                 }
                 self.edit = self.keyboard.clone();
                 self.state.macros = self.state.macros_on_keyboard.clone();
-                self.draft = None;
-                self.notice = None;
+                (self.draft, self.adder) = (None, None);
                 self.remember();
             }
             Message::CopyCommand => return clipboard::write(udev_command()),
@@ -547,8 +651,11 @@ impl App {
                     return Task::none();
                 }
                 self.saving = true;
+                self.adder = None;
+                for w in macros.iter().flatten().filter_map(macros::stuck_warning) {
+                    self.toasts.push(Kind::Warning, w);
+                }
                 self.writing_macros = macros.clone();
-                self.notice = Some("Saving…".into());
                 let worker = self.worker.clone();
                 return Task::perform(
                     async move {
@@ -573,7 +680,7 @@ impl App {
                 match result {
                     // Read back, so the screen shows what the keyboard really holds now.
                     Ok(()) => {
-                        self.notice = Some("Saved to keyboard".into());
+                        self.toasts.push(Kind::Good, "Saved to keyboard");
                         if let Some(m) = self.writing_macros.take() {
                             self.state.macros_on_keyboard = m;
                             (self.state.macros_written_once, self.state.macros_unknown) = (true, false);
@@ -587,7 +694,7 @@ impl App {
                             self.state.macros_unknown = true;
                             self.remember();
                         }
-                        self.notice = Some(format!("Couldn't save: {e}"));
+                        self.toasts.push(Kind::Error, format!("Couldn't save: {e}"));
                         return self.reread_after(&e);
                     }
                 }
@@ -595,13 +702,12 @@ impl App {
             Message::MacroAdd => {
                 let n = self.state.macros.len();
                 self.state.macros.push(crate::proto::macros::Macro { name: format!("Macro {}", n + 1), events: vec![], mode: 0, count: 0, even: None });
-                self.macro_sel = n;
-                (self.draft, self.macro_note) = (None, None);
+                self.open_macro(Some(n));
                 self.remember();
+                return iced::widget::operation::snap_to_end(macros::LIST);
             }
             Message::MacroSelect(i) => {
-                self.macro_sel = i;
-                (self.draft, self.macro_note) = (None, None);
+                self.open_macro(Some(i));
             }
             Message::MacroRename(name) => {
                 // The website allows 1 to 12 characters.
@@ -636,7 +742,7 @@ impl App {
                         macros::drop_macro(layer, i as u8);
                     }
                     self.state.macros.remove(i);
-                    (self.draft, self.macro_note) = (None, None);
+                    self.open_macro(None);
                     self.remember();
                 }
             }
@@ -646,7 +752,8 @@ impl App {
                 } else if let Some(i) = self.macro_at() {
                     self.state.macros[i].events.clear();
                     self.recording = true;
-                    (self.last_key, self.draft, self.macro_note) = (None, None, None);
+                    (self.last_key, self.draft, self.adder) = (None, None, None);
+                    self.toasts.push(Kind::Info, "Recording. Type the keys, then press Stop.");
                 }
             }
             Message::KeyEvent(code, down) => {
@@ -654,10 +761,10 @@ impl App {
                     && let Some(i) = self.macro_at()
                 {
                     match macros::record(&mut self.state.macros[i].events, &mut self.last_key, code, down, Instant::now()) {
-                        macros::RecordResult::Added { shortened: true } => self.macro_note = Some("Delays over 255 ms were shortened to 255 ms."),
+                        macros::RecordResult::Added { shortened: true } => self.toasts.push(Kind::Warning, "Delays over 255 ms are shortened to 255 ms."),
                         macros::RecordResult::Full => {
                             self.stop_recording();
-                            self.macro_note = Some("Recording stopped: a macro holds at most 60 key events.");
+                            self.toasts.push(Kind::Warning, "Recording stopped: a macro holds at most 60 key events.");
                         }
                         _ => {}
                     }
@@ -683,6 +790,7 @@ impl App {
                     self.state.macros[i].events.remove(k);
                     self.draft = None;
                     self.remember();
+                    self.warn_stuck();
                 }
             }
             Message::MacroMode(mode) => {
@@ -697,7 +805,6 @@ impl App {
             }
             Message::ChoosePicture | Message::OriginalPicture => {
                 self.screen_loading = Some("Opening…");
-                self.screen_error = None;
                 let original = matches!(message, Message::OriginalPicture);
                 return Task::perform(
                     async move {
@@ -715,21 +822,20 @@ impl App {
             Message::PictureLoaded(result) => {
                 self.screen_loading = None;
                 match result {
-                    Some(Ok(p)) => (self.screen, self.screen_offset) = (Some(p), (0.0, 0.0)),
-                    Some(Err(e)) => self.screen_error = Some(e),
+                    Some(Ok(p)) => (self.screen, self.screen_crop) = (Some(p), Default::default()),
+                    Some(Err(e)) => self.toasts.push(Kind::Error, e),
                     None => {}
                 }
             }
-            Message::Pan(offset) => self.screen_offset = offset,
+            Message::Crop(crop) => self.screen_crop = crop,
             Message::SendPicture => {
                 if let (Some(p), true, None) = (self.screen.clone(), self.connected(), self.sending) {
                     self.sending = Some(screen::chunk_count(p.picture.frames.len()));
                     self.worker.progress.store(0, std::sync::atomic::Ordering::Relaxed);
-                    self.notice = None;
-                    let (offset, worker) = (self.screen_offset, self.worker.clone());
+                    let (crop, worker) = (self.screen_crop, self.worker.clone());
                     return Task::perform(
                         async move {
-                            let chunks = screen::in_background(move || screen::chunks(&p.picture, offset)).await.unwrap_or_default();
+                            let chunks = screen::in_background(move || screen::chunks(&p.picture, crop)).await.unwrap_or_default();
                             match worker.request(Job::Upload(chunks)).await {
                                 Reply::Done(r) => r,
                                 _ => Ok(()),
@@ -744,10 +850,10 @@ impl App {
                 if let Err(e) = &result {
                     self.note_lost(e);
                 }
-                self.notice = Some(match result {
-                    Ok(()) => "Picture sent to the keyboard".into(),
-                    Err(e) => format!("Couldn't send the picture: {e}"),
-                });
+                match result {
+                    Ok(()) => self.toasts.push(Kind::Good, "Picture sent to the keyboard"),
+                    Err(e) => self.toasts.push(Kind::Error, format!("Couldn't send the picture: {e}")),
+                }
             }
             Message::SyncClock => {
                 return Task::perform(self.worker.request(Job::SetClock), |r| {
@@ -762,10 +868,10 @@ impl App {
                     self.note_lost(e);
                 }
                 let now = crate::proto::local_now();
-                self.notice = Some(match result {
-                    Ok(()) => format!("Clock set to {:02}:{:02}", now.hour, now.minute),
-                    Err(e) => format!("Couldn't set the clock: {e}"),
-                });
+                match result {
+                    Ok(()) => self.toasts.push(Kind::Good, format!("Clock set to {:02}:{:02}", now.hour, now.minute)),
+                    Err(e) => self.toasts.push(Kind::Error, format!("Couldn't set the clock: {e}")),
+                }
             }
             Message::DragStart(k) => {
                 if !self.recording {
@@ -784,19 +890,60 @@ impl App {
             Message::DragEnd => {
                 if self.drag.take().is_some() {
                     self.remember();
+                    self.warn_stuck();
                 }
             }
-            Message::AddKey(usage) => self.add_key = usage,
-            Message::AddEvent(down) => {
-                if let Some(i) = self.macro_at()
-                    && !self.recording
+            Message::AdderOpen => {
+                if self.macro_at().is_some() && !self.recording {
+                    self.adder = Some(macros::Adder::new(self.now));
+                    return iced::widget::operation::focus(macros::SEARCH);
+                }
+            }
+            Message::AdderClose => {
+                if self.adder.take().is_some() {
+                    self.warn_stuck();
+                }
+            }
+            Message::AdderSearch(query) => {
+                if let Some(a) = &mut self.adder {
+                    (a.query, a.at) = (query, 0);
+                    return iced::widget::operation::snap_to(macros::OFFERS, iced::widget::scrollable::RelativeOffset::START);
+                }
+            }
+            Message::AdderChoose(i) => {
+                if let Some(a) = &mut self.adder {
+                    a.at = i;
+                }
+            }
+            Message::AdderStep(by) => {
+                if let Some(a) = &mut self.adder {
+                    let y = a.step(by);
+                    return iced::widget::operation::scroll_to(macros::OFFERS, iced::widget::scrollable::AbsoluteOffset { x: 0.0, y });
+                }
+            }
+            Message::AdderWay(down) => {
+                if let Some(a) = &mut self.adder {
+                    a.way = Some(down);
+                }
+            }
+            Message::AddEvent => {
+                if let (Some(i), Some(a)) = (self.macro_at(), &mut self.adder)
+                    && let Some(usage) = a.key()
                     && self.state.macros[i].events.len() < crate::proto::macros::MAX_EVENTS
                 {
-                    self.state.macros[i].events.push(crate::proto::macros::MacroEvent { usage: self.add_key, down, delay_ms: 10 });
+                    let events = &mut self.state.macros[i].events;
+                    events.push(crate::proto::macros::MacroEvent { usage, down: a.down(events), delay_ms: 10 });
+                    // The next one is the macro's to suggest: after a key goes down, letting it go.
+                    a.way = None;
                     self.draft = None;
                     self.remember();
+                    use iced::widget::operation::{focus, select_all, snap_to_end};
+                    // Ready for the next key: Enter lets this one go, typing replaces it.
+                    return Task::batch([snap_to_end(macros::EVENTS), focus(macros::SEARCH), select_all(macros::SEARCH)]);
                 }
             }
+            Message::ToastHold(id, on) => self.toasts.hold(id, on),
+            Message::ToastDismiss(id) => self.toasts.dismiss(id, self.now),
             Message::LightHex(s) => {
                 let mut task = Task::none();
                 if let Some(rgb) = color::parse_hex(&s) {
@@ -870,8 +1017,9 @@ impl App {
                         }
                     };
                     (self.setup_sel, self.naming) = (Some(i), None);
-                    self.notice = Some(format!("Saved \u{201c}{name}\u{201d} in this app"));
-                    self.remember();
+                    if self.remember() {
+                        self.toasts.push(Kind::Good, format!("Saved \u{201c}{name}\u{201d} in this app"));
+                    }
                 }
             }
             Message::AskDeleteSetup => {
@@ -888,8 +1036,9 @@ impl App {
                 self.dialog = None;
                 if let Some(i) = self.setup_sel.take() {
                     let s = self.state.setups.remove(i);
-                    self.notice = Some(format!("Deleted \u{201c}{}\u{201d}", s.name));
-                    self.remember();
+                    if self.remember() {
+                        self.toasts.push(Kind::Good, format!("Deleted \u{201c}{}\u{201d}", s.name));
+                    }
                 }
             }
             Message::Import => {
@@ -911,7 +1060,7 @@ impl App {
                 self.load_setup(&s, how);
                 self.setup_sel = sel;
             }
-            Message::Imported(Some(Err(e))) => self.notice = Some(e),
+            Message::Imported(Some(Err(e))) => self.toasts.push(Kind::Error, e),
             Message::Imported(None) | Message::Exported(None) => {}
             Message::Export => {
                 let name = self.setup_sel.map_or("ND75 setup".into(), |i| self.state.setups[i].name.clone());
@@ -926,15 +1075,14 @@ impl App {
                 }
             }
             Message::Exported(Some(r)) => {
-                self.notice = Some(match r {
-                    Ok(()) => "Setup exported".into(),
-                    Err(e) => format!("Couldn't export: {e}"),
-                })
+                match r {
+                    Ok(()) => self.toasts.push(Kind::Good, "Setup exported"),
+                    Err(e) => self.toasts.push(Kind::Error, format!("Couldn't export: {e}")),
+                }
             }
             Message::Confirm => {
                 self.dialog = None;
                 self.saving = true;
-                self.notice = Some("Resetting…".into());
                 let worker = self.worker.clone();
                 return Task::perform(
                     async move {
@@ -963,25 +1111,28 @@ impl App {
             Message::LightDone(result) => {
                 if let Err(e) = result {
                     self.note_lost(&e);
-                    self.notice = Some(format!("Couldn't change the lighting: {e}"));
+                    self.toasts.push(Kind::Error, format!("Couldn't change the lighting: {e}"));
                 }
                 if let Some(next) = self.live.done() {
                     return self.write_lighting(next);
                 }
             }
-            Message::Frame(now) => self.t = (now - self.started).as_secs_f32(),
+            Message::Frame(now) => {
+                self.t = now.saturating_duration_since(self.started).as_secs_f32();
+                self.toasts.tick(self.now);
+            }
             Message::ResetDone(result) => {
                 self.saving = false;
                 match result {
                     Ok(()) => {
-                        self.notice = Some("The keyboard is back to its factory layout".into());
+                        self.toasts.push(Kind::Good, "The keyboard is back to its factory layout");
                         self.edit = [None, None];
                         self.selected.clear();
                         self.reading = true;
                         return self.ask(Job::ReadAll);
                     }
                     Err(e) => {
-                        self.notice = Some(format!("Couldn't reset: {e}"));
+                        self.toasts.push(Kind::Error, format!("Couldn't reset: {e}"));
                         return self.reread_after(&e);
                     }
                 }
@@ -997,8 +1148,8 @@ impl App {
                 space().width(Fill),
                 self.setups(),
                 space().width(6),
-                button(text("Import").size(13.5)).style(plain).padding([5, 12]).on_press_maybe(self.keys_ready().then_some(Message::Import)),
-                button(text("Export").size(13.5)).style(plain).padding([5, 12]).on_press_maybe(self.keys_ready().then_some(Message::Export)),
+                button(text("Import").size(13.5)).style(plain).padding([7, 14]).on_press_maybe(self.keys_ready().then_some(Message::Import)),
+                button(text("Export").size(13.5)).style(plain).padding([7, 14]).on_press_maybe(self.keys_ready().then_some(Message::Export)),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -1010,39 +1161,43 @@ impl App {
 
         let middle: Element<Message> = match &self.conn {
             Conn::Connected { .. } => row![self.center(), vrule(), self.inspector()].into(),
+            // Not looked yet: show the page, not a "plug it in" that is gone a moment later.
+            Conn::Missing if !self.looked => row![self.center(), vrule(), self.inspector()].into(),
             Conn::Missing => self.away(DeviceError::NotFound, false),
             Conn::NoPermission => self.away(DeviceError::NoPermission, true),
         };
 
         let base = column![top, hrule(), row![self.rail(), vrule(), middle].height(Fill), hrule(), self.status()];
-        match &self.dialog {
-            None => base.into(),
+        let dialog: Element<Message> = match &self.dialog {
+            None => space().into(),
             Some(d) => {
                 let card = container(
                     column![
                         text(&d.title).font(SEMIBOLD).size(19),
-                        text(&d.body).size(14).color(MUTED),
+                        prose(&d.body).size(14),
+                        space().height(2),
                         row![
                             space().width(Fill),
-                            button(text("Cancel").size(13.5).font(SEMIBOLD)).style(plain).padding([7, 14]).on_press(Message::Cancel),
-                            button(text(d.yes).size(13.5).font(SEMIBOLD)).style(danger).padding([7, 14]).on_press(d.then.clone()),
+                            button(text("Cancel").size(13.5).font(SEMIBOLD)).style(plain).padding([8, 14]).on_press(Message::Cancel),
+                            button(text(d.yes).size(13.5).font(SEMIBOLD)).style(danger).padding([8, 14]).on_press(d.then.clone()),
                         ]
                         .spacing(10),
                     ]
-                    .spacing(14),
+                    .spacing(12),
                 )
                 .max_width(440)
                 .padding(22)
-                .style(dialog);
-                let scrim = container(center(card)).style(fill(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.45)));
-                stack![base, opaque(scrim)].into()
+                .style(style::dialog);
+                opaque(container(center(card)).style(fill(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.45))))
             }
-        }
+        };
+        // Always the same three layers, so a message or a question never resets the page under it.
+        stack![base, self.toasts.view(self.now), dialog].into()
     }
 
     /// The saved-setups list with Save as… and Delete, or the name field while saving.
     fn setups(&self) -> Element<'_, Message> {
-        let small = |label: &'static str, on: Option<Message>| button(text(label).size(13.5)).style(plain).padding([5, 12]).on_press_maybe(on);
+        let small = |label: &'static str, on: Option<Message>| button(text(label).size(13.5)).style(plain).padding([7, 14]).on_press_maybe(on);
         match &self.naming {
             Some(name) => row![
                 text_input("Name this setup", name).id(SETUP_NAME).on_input(Message::SetupName).on_submit(Message::SaveSetup).size(13.5).padding([5, 10]).width(200).style(field),
@@ -1053,7 +1208,7 @@ impl App {
                 let names: Vec<String> = self.state.setups.iter().map(|s| s.name.clone()).collect();
                 let chosen = self.setup_sel.map(|i| self.state.setups[i].name.clone());
                 row![
-                    pick_list(names, chosen, Message::LoadSetup).placeholder("Saved setups").text_size(13.5).padding([5, 10]).width(200),
+                    pick_list(names, chosen, Message::LoadSetup).placeholder("Saved setups").text_size(13.5).padding([6, 10]).width(200).style(picker).menu_style(picker_menu),
                     small("Save as…", self.keys_ready().then_some(Message::NameSetup)),
                     small("Delete", self.setup_sel.map(|_| Message::AskDeleteSetup)),
                 ]
@@ -1068,22 +1223,11 @@ impl App {
         let link = |page: Page, name: &'static str| {
             button(text(name).font(MEDIUM).size(15)).width(Fill).padding([9, 12]).style(tab(self.page == page)).on_press(Message::Page(page))
         };
-        let foot: Element<Message> = match &self.conn {
-            Conn::Connected { version } => column![
-                row![text("●").size(10).color(GOOD), text("Connected").size(12.5).color(MUTED)].spacing(6).align_y(Alignment::Center),
-                text(format!("Firmware {version}")).size(12.5).color(MUTED),
-            ]
-            .into(),
-            Conn::Missing => text("Not connected").size(12.5).color(MUTED).into(),
-            Conn::NoPermission => text("No permission").size(12.5).color(MUTED).into(),
-        };
         column![
             link(Page::Keys, "Keys"),
             link(Page::Lighting, "Lighting"),
             link(Page::Macros, "Macros"),
             link(Page::Screen, "Screen"),
-            space().height(Fill),
-            container(foot).padding([10, 12]),
         ]
         .spacing(3)
         .padding([14, 10])
@@ -1104,8 +1248,8 @@ impl App {
     fn keys_center(&self) -> Element<'_, Message> {
         let i = index(self.layer);
         let (Some(layer), Some(baseline)) = (&self.edit[i], &self.keyboard[i]) else {
-            if self.reading {
-                return center(text("Reading the keyboard…").color(MUTED)).into();
+            if self.reading || !self.looked {
+                return self.keys_page(|| canvas(Blank), "Reading the keyboard…");
             }
             return center(
                 column![
@@ -1119,24 +1263,25 @@ impl App {
         };
         let names: Vec<String> = self.state.macros.iter().map(|m| m.name.clone()).collect();
         let (selected, id) = (&self.selected, self.layer);
+        let hint = if id == LayerId::Fn {
+            "Fn combinations stop working? Press Fn+Win once to put the keyboard back in its normal mode."
+        } else {
+            "Click a key to change what it does. Shift-click to pick several."
+        };
+        self.keys_page(move || canvas(Board { layer, id, baseline, selected, macro_names: names.clone() }), hint)
+    }
+
+    /// The layer switch, a drawing of the board and a line of help, all in the same places whatever the drawing shows.
+    fn keys_page<'a, P: canvas::Program<Message> + 'a>(&self, board: impl Fn() -> canvas::Canvas<P, Message> + 'a, hint: &'static str) -> Element<'a, Message> {
+        let at = self.thumb(Thumb::Layer);
         responsive(move |space| {
-            let seg = |to: LayerId, name: &'static str| {
-                button(text(name).font(MEDIUM).size(14)).padding([6, 18]).style(segment(id == to)).on_press(Message::Layer(to))
-            };
             // Room left for the drawing after the layer switch, the hint and the gaps between them.
             let size = board::size_for(board::unit_for(Size::new(space.width, (space.height - 110.0).max(60.0))));
-            let board = Board { layer, id, baseline, selected, macro_names: names.clone() };
             center(
                 column![
-                    container(row![seg(LayerId::Main, "Main layer"), seg(LayerId::Fn, "Fn layer")]).padding(3).style(card),
-                    canvas(board).width(size.width).height(size.height),
-                    text(if id == LayerId::Fn {
-                        "Fn combinations stop working? Press Fn+Win once to put the keyboard back in its normal mode."
-                    } else {
-                        "Click a key to change what it does. Shift-click to pick several."
-                    })
-                    .size(13.5)
-                    .color(MUTED),
+                    segments([("Main layer", Some(Message::Layer(LayerId::Main))), ("Fn layer", Some(Message::Layer(LayerId::Fn)))], at, 100.0),
+                    board().width(size.width).height(size.height),
+                    prose(hint),
                 ]
                 .spacing(18)
                 .align_x(Alignment::Center),
@@ -1166,7 +1311,9 @@ impl App {
             Page::Macros => macros::panel(self),
             Page::Screen => screen::panel(self),
         };
-        container(body).width(330).height(Fill).padding(18).style(fill(BAR)).into()
+        // Where the whole panel scrolls, its scrollbar's lane is the right margin.
+        let right = if self.page == Page::Keys { 18.0 } else { 6.0 };
+        container(body).width(330).height(Fill).padding(iced::Padding { right, ..iced::Padding::new(18.0) }).style(fill(BAR)).into()
     }
 
     /// Shown instead of the pages while the keyboard can't be used.
@@ -1182,36 +1329,44 @@ impl App {
         center(body).padding(24).into()
     }
 
+    /// The bottom bar: the connection on the left, unsaved changes and what to do with them on the right.
     fn status(&self) -> Element<'_, Message> {
         let n = self.changes();
-        let changes: Element<Message> = match n {
-            0 => space().into(),
-            1 => text("● 1 change not saved").size(13.5).font(MEDIUM).color(AMBER).into(),
-            n => text(format!("● {n} changes not saved")).size(13.5).font(MEDIUM).color(AMBER).into(),
+        let changes = match n {
+            0 => String::new(),
+            1 => "1 change not saved".into(),
+            n => format!("{n} changes not saved"),
         };
-        let hint = match self.page {
-            _ if self.recording => Some("Recording: type the keys, then press Stop."),
-            Page::Lighting => Some("Lighting changes show on the keyboard right away."),
-            Page::Macros => Some("Macros go to the keyboard when you press Save."),
-            Page::Screen => Some("The picture goes to the keyboard when you press Send to keyboard."),
-            _ => None,
+        let (color, state, version) = match &self.conn {
+            Conn::Connected { version } => (GOOD, "Connected", format!("Firmware {version}")),
+            Conn::Missing if !self.looked => (MUTED, "Looking for the keyboard…", String::new()),
+            Conn::Missing => (MUTED, "Not connected", String::new()),
+            Conn::NoPermission => (AMBER, "No permission", String::new()),
         };
-        let notice = text(self.notice.clone().or(hint.map(String::from)).unwrap_or_default()).size(13).color(MUTED);
+        let dot = container(space().width(8).height(8)).style(move |_| container::Style {
+            background: Some(color.into()),
+            border: iced::Border { radius: 4.0.into(), ..Default::default() },
+            ..Default::default()
+        });
         container(
             row![
-                changes,
-                notice,
+                dot,
+                text(state).size(13.5).font(MEDIUM),
+                text(version).size(13.5).color(MUTED),
                 space().width(Fill),
-                button(text("Undo all").size(13.5).font(SEMIBOLD)).style(plain).padding([7, 14]).on_press_maybe((n > 0).then_some(Message::UndoAll)),
-                button(text("Save to keyboard").size(13.5).font(SEMIBOLD))
+                text(changes).size(13.5).font(MEDIUM).color(AMBER),
+                space().width(4),
+                button(text("Undo all").size(13.5).font(SEMIBOLD)).style(plain).padding([8, 14]).on_press_maybe((n > 0).then_some(Message::UndoAll)),
+                button(text(if self.saving { "Saving…" } else { "Save to keyboard" }).size(13.5).font(SEMIBOLD).center().width(Fill))
                     .style(primary)
-                    .padding([7, 14])
+                    .width(140)
+                    .padding([8, 0])
                     .on_press_maybe((n > 0 && self.connected() && !self.saving).then_some(Message::Save)),
             ]
-            .spacing(14)
+            .spacing(10)
             .align_y(Alignment::Center),
         )
-        .height(52)
+        .height(STATUS_HEIGHT)
         .padding([0, 16])
         .align_y(Alignment::Center)
         .style(fill(BAR))
@@ -1254,13 +1409,89 @@ mod tests {
         let _ = app.update(Message::NameSetup);
         let _ = app.update(Message::SetupName("Work".into()));
         let _ = app.update(Message::SaveSetup);
-        let notice = app.notice.clone().unwrap_or_default();
         std::fs::remove_file(blocker).unwrap();
-        assert!(notice.starts_with("Couldn't save"), "{notice}");
+        let said = app.toasts.texts();
+        assert!(!said.is_empty() && said.iter().all(|t| t.starts_with("Couldn't save")), "{said:?}");
     }
 
     fn one_macro() -> crate::proto::macros::Macro {
         crate::proto::macros::Macro { name: "m".into(), events: vec![], mode: 0, count: 0, even: None }
+    }
+
+    fn with_macros(name: &str, names: &[&str]) -> App {
+        let mut app = test_app(name);
+        app.state.macros = names.iter().map(|n| crate::proto::macros::Macro { name: n.to_string(), ..one_macro() }).collect();
+        app
+    }
+
+    #[test]
+    fn no_macro_is_open_until_one_is_clicked() {
+        let mut app = with_macros("open-macro", &["hello", "world"]);
+        let _ = app.update(Message::Page(Page::Macros));
+        assert_eq!(app.macro_at(), None);
+        let _ = app.update(Message::MacroSelect(1));
+        assert_eq!(app.macro_at(), Some(1));
+        let _ = app.update(Message::DeleteMacro);
+        assert_eq!(app.macro_at(), None, "deleting a macro must not open another one");
+        let _ = app.update(Message::MacroAdd);
+        assert_eq!(app.macro_at(), Some(1));
+    }
+
+    #[test]
+    fn enter_twice_adds_a_key_going_down_and_up() {
+        let mut app = with_macros("adder", &["hello"]);
+        let _ = app.update(Message::MacroSelect(0));
+        let _ = app.update(Message::AdderOpen);
+        for q in ["h", "e"] {
+            let _ = app.update(Message::AdderSearch(q.into()));
+            let _ = app.update(Message::AddEvent);
+            let _ = app.update(Message::AddEvent);
+        }
+        let got: Vec<_> = app.state.macros[0].events.iter().map(|e| (e.usage, e.down)).collect();
+        assert_eq!(got, [(0x0B, true), (0x0B, false), (0x08, true), (0x08, false)]);
+        assert!(app.adder.is_some(), "the popup stays open for the next key");
+    }
+
+    #[test]
+    fn the_adder_obeys_the_switch_and_the_limit() {
+        let mut app = with_macros("adder-limit", &["m"]);
+        let _ = app.update(Message::MacroSelect(0));
+        let _ = app.update(Message::AdderOpen);
+        let _ = app.update(Message::AdderWay(false));
+        let _ = app.update(Message::AddEvent);
+        assert!(!app.state.macros[0].events[0].down);
+        for _ in 0..80 {
+            let _ = app.update(Message::AddEvent);
+        }
+        assert_eq!(app.state.macros[0].events.len(), 60);
+    }
+
+    #[test]
+    fn leaving_the_macro_closes_the_adder() {
+        for leave in [Message::MacroSelect(1), Message::Page(Page::Keys), Message::Record, Message::AdderClose, Message::UndoAllNow] {
+            let mut app = with_macros("adder-leave", &["a", "b"]);
+            let _ = app.update(Message::MacroSelect(0));
+            let _ = app.update(Message::AdderOpen);
+            let _ = app.update(leave);
+            assert!(app.adder.is_none());
+        }
+    }
+
+    #[test]
+    fn a_page_hint_shows_once() {
+        let mut app = test_app("hints");
+        for p in [Page::Lighting, Page::Keys, Page::Lighting] {
+            let _ = app.update(Message::Page(p));
+        }
+        assert_eq!(app.toasts.texts().len(), 1);
+    }
+
+    #[test]
+    fn saving_a_macro_that_holds_a_key_warns() {
+        let mut app = with_macros("stuck", &["hello"]);
+        app.state.macros[0].events = vec![crate::proto::macros::MacroEvent { usage: 4, down: true, delay_ms: 10 }];
+        let _ = app.update(Message::SaveNow);
+        assert_eq!(app.toasts.kinds(), [Kind::Warning]);
     }
 
     #[test]

@@ -5,7 +5,7 @@ A Linux app for the Chilkey ND75 keyboard. Chilkey only offers a web configurato
 - **Keys:** change what any key sends, on the main layer and the Fn layer.
 - **Lighting:** the 20 effects, with brightness, speed, colour and direction.
 - **Macros:** record key sequences or build them by hand, set the delay between keys, and put them on keys.
-- **Screen:** send a picture or GIF to the little screen, and set its clock.
+- **Screen:** crop a picture or GIF to the pixel, send it to the little screen, and set its clock.
 - **Saved setups:** keep several keymaps in the app, and import or export them as files.
 
 Written in Rust with iced. Tested on firmware V101, over the cable only (not Bluetooth or 2.4 GHz).
