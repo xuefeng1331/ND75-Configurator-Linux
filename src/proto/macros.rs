@@ -42,10 +42,15 @@ pub fn macro_packets(macros: &[Macro]) -> Vec<Packet> {
     for m in macros {
         buf[pos] = (m.events.len() * 2) as u8;
         pos += 8;
-        for e in &m.events {
+        for (k, e) in m.events.iter().enumerate() {
             // The website writes 10 for "no delay".
             let ms = m.even.unwrap_or(e.delay_ms);
-            let delay = if ms == 0 { 10 } else { ms.min(255) as u8 };
+            let mut delay = if ms == 0 { 10 } else { ms.min(255) as u8 };
+            // The keyboard reports keys once per ms, so 1 ms between a key's own down and up (or up and
+            // down) can fall into one report and the press is lost: measured as "helo" from "hello".
+            if delay < 2 && m.events.get(k + 1).is_some_and(|n| n.usage == e.usage) {
+                delay = 2;
+            }
             buf[pos..pos + 8].copy_from_slice(&[0, 0, e.usage, if e.down { 0xB0 } else { 0x30 }, delay, 0, 0, 0x50]);
             pos += 8;
         }
@@ -72,7 +77,7 @@ mod tests {
 
     #[test]
     fn even_pause_replaces_every_delay() {
-        let m = Macro { name: "a".into(), events: vec![ev(0x04, true, 66), ev(0x04, false, 140)], mode: 0, count: 0, even: Some(1) };
+        let m = Macro { name: "a".into(), events: vec![ev(0x04, true, 66), ev(0x05, true, 140)], mode: 0, count: 0, even: Some(1) };
         let p = macro_packets(&[m]);
         assert_eq!((p[6][28], p[6][36]), (1, 1));
     }
@@ -95,6 +100,18 @@ mod tests {
         assert_eq!(p[7][62..64], [0xAA, 0x55]);
         assert!(p[7][..62].iter().all(|&b| b == 0));
         assert!(p[6][40..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn a_keys_own_down_and_up_are_never_1_ms_apart() {
+        let l = |down| ev(0x0f, down, 1);
+        let events = vec![l(true), l(false), l(true), l(false), ev(0x04, true, 1), ev(0x05, true, 1)];
+        for even in [None, Some(1)] {
+            let p = macro_packets(&[Macro { name: "a".into(), events: events.clone(), mode: 0, count: 0, even }]);
+            let b = p.concat();
+            let delays: Vec<u8> = (0..6).map(|i| b[DATA_START + 8 + 8 * i + 4]).collect();
+            assert_eq!(delays, [2, 2, 2, 1, 1, 1], "even = {even:?}");
+        }
     }
 
     #[test]
