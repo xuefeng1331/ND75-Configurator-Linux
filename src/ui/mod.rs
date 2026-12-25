@@ -835,7 +835,13 @@ impl App {
                 column![
                     container(row![seg(LayerId::Main, "Main layer"), seg(LayerId::Fn, "Fn layer")]).padding(3).style(card),
                     canvas(board).width(size.width).height(size.height),
-                    text("Click a key to change what it does. Shift-click to pick several.").size(13.5).color(MUTED),
+                    text(if id == LayerId::Fn {
+                        "Fn combinations stop working? Press Fn+Win once to put the keyboard back in its normal mode."
+                    } else {
+                        "Click a key to change what it does. Shift-click to pick several."
+                    })
+                    .size(13.5)
+                    .color(MUTED),
                 ]
                 .spacing(18)
                 .align_x(Alignment::Center),
