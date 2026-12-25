@@ -1,50 +1,62 @@
-# ND75
+# ND75 Configurator - Linux
 
-A Linux app for the Chilkey ND75 keyboard. Chilkey only offers a web configurator (nd75.chilkey.com), so this app does the same job natively. It talks to the keyboard over its USB cable:
+I got bored of my keyboard's limited support. The Chilkey ND75 has no app, only a website, so I made my own app for Linux.
 
-- **Keys:** change what any key sends, on the main layer and the Fn layer.
-- **Lighting:** the 20 effects, with brightness, speed, colour and direction.
-- **Macros:** record key sequences or build them by hand, set the delay between keys, and put them on keys.
-- **Screen:** crop a picture or GIF to the pixel, send it to the little screen, and set its clock.
-- **Saved setups:** keep several keymaps in the app, and import or export them as files.
+![Changing what a key does](docs/screenshots/keys.png)
 
-Written in Rust with iced. Tested on firmware V101, over the cable only (not Bluetooth or 2.4 GHz).
+## What it can do
 
-## Permission to open the keyboard
+- **Keys:** change what any key does, on the normal layer and the Fn layer.
+- **Lighting:** 19 light effects, with colour, brightness, speed and direction.
+- **Macros:** record your typing or build it key by key, then put it on a key.
+- **Screen:** put your own picture or GIF on the keyboard's little screen, and set its clock.
+- **Saved setups:** save your keys and macros under a name, and load them again later.
 
-Linux only lets root open the keyboard's settings channel. Run this once to let your own user account open the ND75 and nothing else, then replug the keyboard:
+![Lighting](docs/screenshots/lighting.png)
+![Macros](docs/screenshots/macros.png)
+
+## Get it
+
+You need [Rust](https://rustup.rs) (a recent version), `pkg-config` and `libudev`. On Ubuntu or Debian, `libudev` is the package `libudev-dev`.
+
+```sh
+git clone https://github.com/xuefeng1331/ND75-Configurator-Linux
+cd ND75-Configurator-Linux
+cargo build --release
+```
+
+Linux doesn't let normal apps talk to the keyboard, so run this once, then unplug the keyboard and plug it back in:
 
 ```sh
 sudo cp assets/70-nd75.rules /etc/udev/rules.d/
 sudo udevadm control --reload && sudo udevadm trigger
 ```
 
-Without it, the app shows the same command with a button to copy it.
-
-## Build and install
+Then start it:
 
 ```sh
-cargo build --release
+./target/release/nd75
+```
+
+To add it to your app menu (`~/.local/bin` must be on your `PATH`):
+
+```sh
 install -Dm755 target/release/nd75 ~/.local/bin/nd75
 install -Dm644 assets/nd75.desktop ~/.local/share/applications/nd75.desktop
 ```
 
-`~/.local/bin` must be on your `PATH` for the launcher entry to find it.
+## Good to know
 
-The app keeps its settings, macros and saved setups in `~/.config/nd75/state.json`.
+- It works over the USB cable only, not Bluetooth or 2.4 GHz.
+- I only tested it on my own ND75, with firmware V101.
+- **Fn keys stopped working?** Press **Fn+Win** once. The keyboard has a mode that turns them off, and the app can't see or change it.
+- Pictures can be PNG, JPG, GIF, WebP, BMP or TIFF, up to 50 MB. The screen takes 60 frames, so longer GIFs are shortened to 60.
+- The **Original picture** button only works if you have the keyboard's first animation saved as `~/.local/share/nd75/original-screen.gif`. It belongs to Chilkey, so it isn't included here.
+- Your settings, macros and setups are in `~/.config/nd75/state.json`.
+- `nd75 --dump` prints what every key does. It only reads and changes nothing.
 
-## The original screen animation
+This is a fan project. It is not made by Chilkey, so use it at your own risk.
 
-The **Original picture** button on the Screen page loads `~/.local/share/nd75/original-screen.gif`. That's the animation the keyboard came with, taken from Chilkey's website, so it isn't in this repository. Neither is the rest of the `reference/` folder used while writing the app. Without the file, every other part of the Screen page still works.
+## License
 
-## Reading the keyboard without the window
-
-```sh
-nd75 --dump
-```
-
-prints the firmware version and what every key does on both layers. It only reads, and changes nothing.
-
-## If Fn combinations stop working
-
-The keyboard has a mode where the Fn key stops working: Fn combinations, macros on the Fn layer and the screen menus all stop responding. Press **Fn+Win** once to put it back. The app can't see or change this mode.
+MIT. The Barlow fonts have their own licence, in `assets/fonts/OFL.txt`.
