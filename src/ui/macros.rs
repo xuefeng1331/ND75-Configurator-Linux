@@ -1,0 +1,296 @@
+//! The Macros page: record keystrokes with their delays, pick how a macro runs.
+
+use std::time::Instant;
+
+use iced::keyboard::key::Code;
+use iced::widget::{button, column, container, radio, row, scrollable, space, text, text_input};
+use iced::{Alignment, Element, Fill};
+
+use super::style::*;
+use super::{App, Message};
+use crate::proto::codes::label;
+use crate::proto::hid_usage::usage_for;
+use crate::proto::macros::{MAX_EVENTS, Macro, MacroEvent};
+use crate::proto::{Action, Layer};
+
+/// Run modes, listed by the value the keyboard takes.
+const MODES: [&str; 5] = ["Play once", "Play several times", "Stop when pressed again", "Release to stop", "Click to play"];
+
+/// The draft field id of the play count (delay fields use their event's index).
+pub const COUNT_FIELD: usize = usize::MAX;
+
+/// "A", "Left Shift": the name of a recorded key.
+fn key_name(usage: u8) -> String {
+    let a = match usage {
+        0xE0..=0xE7 => Action::Key { mods: 1 << (usage - 0xE0), usage: 0 },
+        _ => Action::Key { mods: 0, usage },
+    };
+    label(a, &[])
+}
+
+/// A number field showing what's being typed, even while it isn't a valid number yet.
+fn number<'a>(app: &App, field: usize, value: impl ToString, on: impl Fn(String) -> Message + 'a) -> Element<'a, Message> {
+    let shown = match &app.draft {
+        Some((f, s)) if *f == field => s.clone(),
+        _ => value.to_string(),
+    };
+    text_input("", &shown).on_input(on).size(13.5).padding([3, 6]).width(52).into()
+}
+
+pub fn center(app: &App) -> Element<'_, Message> {
+    let Some(i) = app.macro_at() else {
+        return container(
+            column![
+                text("No macros yet").size(20).font(SEMIBOLD),
+                text("A macro types a series of keystrokes when you press one key.").size(14).color(MUTED),
+                button(text("Add macro").size(14).font(SEMIBOLD)).style(primary).padding([8, 18]).on_press(Message::MacroAdd),
+            ]
+            .spacing(12)
+            .align_x(Alignment::Center),
+        )
+        .center(Fill)
+        .into();
+    };
+    let m = &app.state.macros[i];
+    let editing = !app.recording;
+    // Text fields are swapped for plain text while recording, so typed keys can't land in them.
+    let name: Element<Message> = if editing {
+        text_input("Name", &m.name).on_input(Message::MacroRename).size(18).font(SEMIBOLD).padding([6, 10]).width(280).into()
+    } else {
+        text(&m.name).size(20).font(SEMIBOLD).into()
+    };
+    let record = if app.recording {
+        button(text("Stop").size(14).font(SEMIBOLD)).style(danger)
+    } else {
+        button(text(if m.events.is_empty() { "Record" } else { "Record again" }).size(14).font(SEMIBOLD)).style(primary)
+    }
+    .padding([8, 18])
+    .on_press(Message::Record);
+
+    let rows = m.events.iter().enumerate().map(|(k, e)| {
+        let delay = if editing { number(app, k, e.delay_ms, move |s| Message::EventDelay(k, s)) } else { text(e.delay_ms).size(13.5).width(52).into() };
+        row![
+            text(if e.down { "Key down" } else { "Key up" }).size(13).color(if e.down { SIGNAL } else { MUTED }).width(72),
+            text(key_name(e.usage)).size(14).font(MEDIUM).width(Fill),
+            text("then wait").size(13).color(MUTED),
+            delay,
+            text("ms").size(13).color(MUTED),
+            button(text("×").size(17)).style(plain).padding([0, 8]).on_press_maybe(editing.then_some(Message::EventDelete(k))),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .padding([4, 12])
+        .into()
+    });
+    let events: Element<Message> = if m.events.is_empty() {
+        let why = if app.recording { "Press the keys you want the macro to type." } else { "Nothing recorded yet. Press Record, then type the keys." };
+        container(text(why).size(14).color(MUTED)).center(Fill).into()
+    } else {
+        scrollable(column(rows)).direction(thin()).height(Fill).into()
+    };
+    let count = format!("{} of {MAX_EVENTS} key events", m.events.len());
+    let foot = match app.macro_note {
+        Some(note) => format!("{count}. {note}"),
+        None => count,
+    };
+    container(
+        column![
+            row![name, space().width(Fill), record].align_y(Alignment::Center),
+            container(events).padding([6, 0]).style(card).width(Fill).height(Fill),
+            text(foot).size(13).color(MUTED),
+        ]
+        .spacing(14)
+        .max_width(720),
+    )
+    .padding(24)
+    .center_x(Fill)
+    .into()
+}
+
+pub fn panel(app: &App) -> Element<'_, Message> {
+    let sel = app.macro_at();
+    let free = !app.recording;
+    let read = app.edit.iter().all(Option::is_some);
+    let rows = app.state.macros.iter().enumerate().map(|(i, m)| {
+        button(row![text(&m.name).size(14).width(Fill), text(m.events.len()).size(12.5).color(MUTED)])
+            .style(move |_, status| list_row(sel == Some(i))(status))
+            .width(Fill)
+            .padding([7, 10])
+            .on_press_maybe(free.then_some(Message::MacroSelect(i)))
+            .into()
+    });
+    let mut body = column![
+        text("Macros").size(13).color(MUTED),
+        column(rows).spacing(1),
+        row![
+            button(text("Add macro").size(13.5)).style(plain).padding([6, 12]).on_press_maybe((free && app.state.macros.len() < 100).then_some(Message::MacroAdd)),
+            button(text("Delete…").size(13.5)).style(plain).padding([6, 12]).on_press_maybe((free && read && sel.is_some()).then_some(Message::AskDeleteMacro)),
+        ]
+        .spacing(8),
+    ]
+    .spacing(10);
+    if let Some(i) = sel {
+        let m = &app.state.macros[i];
+        let modes = column(MODES.iter().enumerate().map(|(v, name)| radio(*name, v as u8, Some(m.mode), Message::MacroMode).size(16).text_size(14).spacing(8).into())).spacing(10);
+        body = body.push(column![text("When its key is pressed").size(13).color(MUTED), modes].spacing(10));
+        if m.mode == 1 {
+            body = body.push(row![text("Play it").size(14), number(app, COUNT_FIELD, m.count, Message::MacroCount), text("times").size(14)].spacing(8).align_y(Alignment::Center));
+        }
+        if !read {
+            body = body.push(text("Connect the keyboard to delete a macro: keys point at macros by their place in this list.").size(13).color(MUTED));
+        }
+    }
+    body = body.push(text("To use a macro, pick it for a key on the Keys page, under Macros.").size(13).color(MUTED));
+    scrollable(body.spacing(18)).direction(thin()).height(Fill).into()
+}
+
+#[derive(Debug, PartialEq)]
+pub enum RecordResult {
+    Added { shortened: bool },
+    Skipped,
+    Full,
+}
+
+fn held(events: &[MacroEvent], usage: u8) -> bool {
+    events.iter().rev().find(|e| e.usage == usage).is_some_and(|e| e.down)
+}
+
+/// Adds one key event; the event before it waits for the time that passed since it.
+pub fn record(events: &mut Vec<MacroEvent>, last: &mut Option<Instant>, code: Code, down: bool, now: Instant) -> RecordResult {
+    let Some(usage) = usage_for(code) else { return RecordResult::Skipped };
+    // A held key repeating, or a key released that went down before recording began.
+    if held(events, usage) == down {
+        return RecordResult::Skipped;
+    }
+    if events.len() >= MAX_EVENTS {
+        return RecordResult::Full;
+    }
+    let mut shortened = false;
+    if let (Some(prev), Some(at)) = (events.last_mut(), *last) {
+        let ms = now.duration_since(at).as_millis();
+        shortened = ms > 255;
+        prev.delay_ms = ms.clamp(1, 255) as u16;
+    }
+    // 10 ms is what the website writes for the last event.
+    events.push(MacroEvent { usage, down, delay_ms: 10 });
+    *last = Some(now);
+    RecordResult::Added { shortened }
+}
+
+/// Drops presses that are never released, so playing the macro can't leave a key stuck down.
+pub fn finish(events: &mut Vec<MacroEvent>) {
+    let keep: Vec<bool> =
+        (0..events.len()).map(|i| !events[i].down || events[i + 1..].iter().any(|e| e.usage == events[i].usage && !e.down)).collect();
+    let mut keep = keep.into_iter();
+    events.retain(|_| keep.next().unwrap_or(true));
+}
+
+/// Macro `gone` is deleted: its keys go back to their default, keys on later macros follow them down one place.
+pub fn drop_macro(layer: &mut Layer, gone: u8) {
+    for a in layer.0.iter_mut() {
+        if let Action::Macro { index, .. } = a {
+            if *index == gone {
+                *a = Action::Default;
+            } else if *index > gone {
+                *index -= 1;
+            }
+        }
+    }
+}
+
+/// The run mode lives in each key's slot: copy every macro's current mode onto its keys. True if any key changed.
+pub fn sync_modes(layer: &mut Layer, macros: &[Macro]) -> bool {
+    let mut changed = false;
+    for a in layer.0.iter_mut() {
+        if let Action::Macro { index, mode, count } = a
+            && let Some(m) = macros.get(*index as usize)
+            && (*mode, *count) != (m.mode, m.count)
+        {
+            (*mode, *count) = (m.mode, m.count);
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::macros::{Macro, MacroEvent};
+    use crate::proto::{Action, Layer};
+    use iced::keyboard::key::Code;
+    use std::time::{Duration, Instant};
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn record_stops_at_60() {
+        let (mut ev, mut last, t) = (vec![], None, Instant::now());
+        for i in 0..30 {
+            record(&mut ev, &mut last, Code::KeyA, true, t + ms(i * 100));
+            record(&mut ev, &mut last, Code::KeyA, false, t + ms(i * 100 + 30));
+        }
+        assert_eq!(ev.len(), 60);
+        assert_eq!(record(&mut ev, &mut last, Code::KeyB, true, t + ms(10_000)), RecordResult::Full);
+        assert_eq!(ev.len(), 60);
+    }
+
+    #[test]
+    fn record_skips_unknown_keys() {
+        let (mut ev, mut last) = (vec![], None);
+        assert_eq!(record(&mut ev, &mut last, Code::F35, true, Instant::now()), RecordResult::Skipped);
+        assert!(ev.is_empty() && last.is_none());
+    }
+
+    #[test]
+    fn record_ignores_repeats() {
+        let (mut ev, mut last, t) = (vec![], None, Instant::now());
+        record(&mut ev, &mut last, Code::KeyA, true, t);
+        assert_eq!(record(&mut ev, &mut last, Code::KeyA, true, t + ms(500)), RecordResult::Skipped);
+        record(&mut ev, &mut last, Code::KeyA, false, t + ms(600));
+        assert_eq!(ev.iter().map(|e| e.down).collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
+    fn record_times_delays() {
+        let (mut ev, mut last, t) = (vec![], None, Instant::now());
+        assert_eq!(record(&mut ev, &mut last, Code::KeyA, true, t), RecordResult::Added { shortened: false });
+        assert_eq!(record(&mut ev, &mut last, Code::KeyA, false, t + ms(40)), RecordResult::Added { shortened: false });
+        assert_eq!(record(&mut ev, &mut last, Code::KeyB, true, t + ms(1040)), RecordResult::Added { shortened: true });
+        assert_eq!((ev[0].delay_ms, ev[1].delay_ms, ev[2].delay_ms), (40, 255, 10));
+        // Releasing a key that was already down when recording started records nothing.
+        assert_eq!(record(&mut ev, &mut last, Code::KeyC, false, t + ms(1100)), RecordResult::Skipped);
+    }
+
+    #[test]
+    fn finish_drops_unreleased_keys() {
+        let ev = |usage, down| MacroEvent { usage, down, delay_ms: 10 };
+        let mut events = vec![ev(4, true), ev(5, true), ev(4, false)];
+        finish(&mut events);
+        assert_eq!(events, [ev(4, true), ev(4, false)]);
+    }
+
+    #[test]
+    fn drop_macro_shifts_later_indices() {
+        let m = |index| Action::Macro { index, mode: 0, count: 0 };
+        let mut l = Layer::defaults();
+        (l.0[1], l.0[2], l.0[3]) = (m(0), m(1), m(2));
+        drop_macro(&mut l, 1);
+        assert_eq!(l.0[1..4], [m(0), Action::Default, m(1)]);
+    }
+
+    #[test]
+    fn sync_modes_follows_run_mode() {
+        let mut l = Layer::defaults();
+        l.0[5] = Action::Macro { index: 0, mode: 0, count: 0 };
+        // A macro the app doesn't know (set some other way) is left alone.
+        l.0[6] = Action::Macro { index: 3, mode: 0, count: 0 };
+        let macros = [Macro { name: "a".into(), events: vec![], mode: 1, count: 3 }];
+        assert!(sync_modes(&mut l, &macros));
+        assert_eq!(l.0[5], Action::Macro { index: 0, mode: 1, count: 3 });
+        assert_eq!(l.0[6], Action::Macro { index: 3, mode: 0, count: 0 });
+        assert!(!sync_modes(&mut l, &macros));
+    }
+}

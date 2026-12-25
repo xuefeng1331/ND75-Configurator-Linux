@@ -81,6 +81,11 @@ impl Board<'_> {
         if a == Action::Default || a == k.default {
             let printed = if self.id == LayerId::Fn { k.fn_legend } else { k.legend };
             (printed.to_string(), false)
+        } else if let Action::Macro { index, .. } = a
+            && let Some(name) = self.macro_names.get(index as usize)
+        {
+            // A cap has no room for the "Macro: " prefix.
+            (name.clone(), true)
         } else {
             (label(a, &self.macro_names), true)
         }

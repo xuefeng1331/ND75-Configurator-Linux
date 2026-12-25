@@ -25,6 +25,8 @@ pub enum DeviceError {
     NoPermission,
     Disconnected,
     BadReply(String),
+    /// Refused before sending: the macros don't fit the keyboard's macro command.
+    TooMuchMacroData,
 }
 
 impl fmt::Display for DeviceError {
@@ -34,6 +36,7 @@ impl fmt::Display for DeviceError {
             DeviceError::NoPermission => write!(f, "Linux won't let the app open the keyboard yet"),
             DeviceError::Disconnected => write!(f, "The keyboard was disconnected"),
             DeviceError::BadReply(why) => write!(f, "The keyboard answered unexpectedly: {why}"),
+            DeviceError::TooMuchMacroData => write!(f, "There's too much macro data for the keyboard. Delete some macros or shorten them"),
         }
     }
 }

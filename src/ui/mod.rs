@@ -3,6 +3,7 @@
 mod board;
 mod keys;
 mod lighting;
+mod macros;
 mod style;
 
 use std::time::{Duration, Instant};
@@ -49,12 +50,26 @@ pub enum Message {
     LightDone(Result<(), DeviceError>),
     /// Animation tick for the lighting preview.
     Frame(Instant),
+    MacroAdd,
+    MacroSelect(usize),
+    MacroRename(String),
+    AskDeleteMacro,
+    DeleteMacro,
+    /// Start or stop recording.
+    Record,
+    KeyEvent(iced::keyboard::key::Code, bool),
+    EventDelay(usize, String),
+    EventDelete(usize),
+    MacroMode(u8),
+    MacroCount(String),
+    /// Save after the first-time macro warning was accepted.
+    SaveNow,
 }
 
 /// A question that needs a yes before something hard to undo.
 struct Dialog {
-    title: &'static str,
-    body: &'static str,
+    title: String,
+    body: String,
     yes: &'static str,
     then: Message,
 }
@@ -84,6 +99,14 @@ struct App {
     started: Instant,
     /// Seconds since start, for the lighting preview.
     t: f32,
+    macro_sel: usize,
+    recording: bool,
+    last_key: Option<Instant>,
+    macro_note: Option<&'static str>,
+    /// A number field being typed in: (field, text).
+    draft: Option<(usize, String)>,
+    /// The macros a save in flight is writing.
+    writing_macros: Option<Vec<crate::proto::macros::Macro>>,
 }
 
 const RULE: &str = include_str!("../../assets/70-nd75.rules");
@@ -150,6 +173,12 @@ impl App {
             live: lighting::Live::default(),
             started: Instant::now(),
             t: 0.0,
+            macro_sel: 0,
+            recording: false,
+            last_key: None,
+            macro_note: None,
+            draft: None,
+            writing_macros: None,
         };
         let probe = app.ask(Job::Probe);
         (app, probe)
@@ -164,12 +193,42 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let probe = iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick);
+        use iced::keyboard::{Event as Key, key::Physical};
+        let mut subs = vec![iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick)];
         if self.page == Page::Lighting {
-            Subscription::batch([probe, iced::time::every(Duration::from_millis(33)).map(Message::Frame)])
-        } else {
-            probe
+            subs.push(iced::time::every(Duration::from_millis(33)).map(Message::Frame));
         }
+        if self.recording {
+            subs.push(iced::event::listen_with(|e, _, _| match e {
+                iced::Event::Keyboard(Key::KeyPressed { physical_key: Physical::Code(c), repeat: false, .. }) => Some(Message::KeyEvent(c, true)),
+                iced::Event::Keyboard(Key::KeyReleased { physical_key: Physical::Code(c), .. }) => Some(Message::KeyEvent(c, false)),
+                _ => None,
+            }));
+        }
+        Subscription::batch(subs)
+    }
+
+    fn macro_at(&self) -> Option<usize> {
+        (!self.state.macros.is_empty()).then(|| self.macro_sel.min(self.state.macros.len() - 1))
+    }
+
+    /// Key slots that differ from the keyboard, plus one if the macros do.
+    fn changes(&self) -> usize {
+        pending(&self.keyboard, &self.edit) + usize::from(self.state.macros != self.state.macros_on_keyboard)
+    }
+
+    fn sync_modes(&mut self) {
+        for layer in self.edit.iter_mut().flatten() {
+            macros::sync_modes(layer, &self.state.macros);
+        }
+    }
+
+    fn stop_recording(&mut self) {
+        if let Some(i) = self.macro_at() {
+            macros::finish(&mut self.state.macros[i].events);
+        }
+        self.recording = false;
+        self.remember();
     }
 
     fn write_lighting(&self, l: crate::proto::lighting::Lighting) -> Task<Message> {
@@ -211,6 +270,7 @@ impl App {
                                 self.edit[i] = Some(layer.clone());
                             }
                             self.keyboard[i] = Some(layer);
+                            self.sync_modes();
                         }
                         Err(e) => {
                             self.keyboard[i] = None;
@@ -220,7 +280,12 @@ impl App {
                 }
             }
             Message::Reply(Reply::Done(_)) => {}
-            Message::Page(p) => self.page = p,
+            Message::Page(p) => {
+                if self.recording {
+                    self.stop_recording();
+                }
+                self.page = p;
+            }
             Message::Layer(id) => self.layer = id,
             Message::KeyClicked { key, add } => {
                 if add {
@@ -234,8 +299,14 @@ impl App {
                 }
             }
             Message::UndoAll => {
+                if self.recording {
+                    self.stop_recording();
+                }
                 self.edit = self.keyboard.clone();
+                self.state.macros = self.state.macros_on_keyboard.clone();
+                self.draft = None;
                 self.notice = None;
+                self.remember();
             }
             Message::CopyCommand => return clipboard::write(udev_command()),
             Message::Search(s) => self.search = s,
@@ -249,15 +320,39 @@ impl App {
                 }
             }
             Message::Save => {
+                if self.state.macros != self.state.macros_on_keyboard && !self.state.macros_written_once {
+                    self.dialog = Some(Dialog {
+                        title: "Replace the keyboard's macros?".into(),
+                        body: "Saving replaces any macros already on the keyboard (they can't be read back). Continue?".into(),
+                        yes: "Save to keyboard",
+                        then: Message::SaveNow,
+                    });
+                    return Task::none();
+                }
+                return self.update(Message::SaveNow);
+            }
+            Message::SaveNow => {
+                self.dialog = None;
+                if self.recording {
+                    self.stop_recording();
+                }
                 let jobs = keys::layers_to_save(&self.keyboard, &self.edit);
-                if jobs.is_empty() || self.saving {
+                let macros = (self.state.macros != self.state.macros_on_keyboard).then(|| self.state.macros.clone());
+                if (jobs.is_empty() && macros.is_none()) || self.saving {
                     return Task::none();
                 }
                 self.saving = true;
+                self.writing_macros = macros.clone();
                 self.notice = Some("Saving…".into());
                 let worker = self.worker.clone();
                 return Task::perform(
                     async move {
+                        // Macros first: the keys point at them.
+                        if let Some(m) = macros
+                            && let Reply::Done(Err(e)) = worker.request(Job::WriteMacros(m)).await
+                        {
+                            return Err(e);
+                        }
                         for (id, layer) in jobs {
                             if let Reply::Done(Err(e)) = worker.request(Job::WriteLayer(id, layer)).await {
                                 return Err(e);
@@ -273,17 +368,142 @@ impl App {
                 match result {
                     // Read back, so the screen shows what the keyboard really holds now.
                     Ok(()) => {
+                        if let Some(m) = self.writing_macros.take() {
+                            self.state.macros_on_keyboard = m;
+                            self.state.macros_written_once = true;
+                            self.remember();
+                        }
                         self.notice = Some("Saved to keyboard".into());
                         self.reading = true;
                         return self.ask(Job::ReadAll);
                     }
-                    Err(e) => self.notice = Some(format!("Couldn't save: {e}")),
+                    Err(e) => {
+                        self.writing_macros = None;
+                        self.notice = Some(format!("Couldn't save: {e}"));
+                    }
+                }
+            }
+            Message::MacroAdd => {
+                let n = self.state.macros.len();
+                self.state.macros.push(crate::proto::macros::Macro { name: format!("Macro {}", n + 1), events: vec![], mode: 0, count: 0 });
+                self.macro_sel = n;
+                (self.draft, self.macro_note) = (None, None);
+                self.remember();
+            }
+            Message::MacroSelect(i) => {
+                self.macro_sel = i;
+                (self.draft, self.macro_note) = (None, None);
+            }
+            Message::MacroRename(name) => {
+                // The website allows 1 to 12 characters.
+                if let Some(i) = self.macro_at()
+                    && (1..=12).contains(&name.chars().count())
+                {
+                    self.state.macros[i].name = name;
+                    self.remember();
+                }
+            }
+            Message::AskDeleteMacro => {
+                if let Some(i) = self.macro_at() {
+                    let users = self
+                        .edit
+                        .iter()
+                        .flatten()
+                        .flat_map(|l| l.0.iter())
+                        .filter(|a| matches!(a, crate::proto::Action::Macro { index, .. } if *index as usize == i))
+                        .count();
+                    let body = match users {
+                        0 => "No key uses it.".to_string(),
+                        1 => "1 key uses it. That key goes back to what it did by default.".to_string(),
+                        n => format!("{n} keys use it. Those keys go back to what they did by default."),
+                    };
+                    self.dialog = Some(Dialog { title: format!("Delete \u{201c}{}\u{201d}?", self.state.macros[i].name), body, yes: "Delete macro", then: Message::DeleteMacro });
+                }
+            }
+            Message::DeleteMacro => {
+                self.dialog = None;
+                if let Some(i) = self.macro_at() {
+                    for layer in self.edit.iter_mut().flatten() {
+                        macros::drop_macro(layer, i as u8);
+                    }
+                    self.state.macros.remove(i);
+                    (self.draft, self.macro_note) = (None, None);
+                    self.remember();
+                }
+            }
+            Message::Record => {
+                if self.recording {
+                    self.stop_recording();
+                } else if let Some(i) = self.macro_at() {
+                    self.state.macros[i].events.clear();
+                    self.recording = true;
+                    (self.last_key, self.draft, self.macro_note) = (None, None, None);
+                }
+            }
+            Message::KeyEvent(code, down) => {
+                if self.recording
+                    && let Some(i) = self.macro_at()
+                {
+                    match macros::record(&mut self.state.macros[i].events, &mut self.last_key, code, down, Instant::now()) {
+                        macros::RecordResult::Added { shortened: true } => self.macro_note = Some("Delays over 255 ms were shortened to 255 ms."),
+                        macros::RecordResult::Full => {
+                            self.stop_recording();
+                            self.macro_note = Some("Recording stopped: a macro holds at most 60 key events.");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Message::EventDelay(k, s) => {
+                if let Some(i) = self.macro_at()
+                    && let Some(e) = self.state.macros[i].events.get_mut(k)
+                {
+                    if let Ok(ms) = s.parse::<u16>()
+                        && (1..=255).contains(&ms)
+                    {
+                        e.delay_ms = ms;
+                        self.remember();
+                    }
+                    self.draft = Some((k, s));
+                }
+            }
+            Message::EventDelete(k) => {
+                if let Some(i) = self.macro_at()
+                    && k < self.state.macros[i].events.len()
+                {
+                    let events = &mut self.state.macros[i].events;
+                    events.remove(k);
+                    macros::finish(events);
+                    self.draft = None;
+                    self.remember();
+                }
+            }
+            Message::MacroMode(mode) => {
+                if let Some(i) = self.macro_at() {
+                    let m = &mut self.state.macros[i];
+                    // As the website does: only "Play several times" keeps a count.
+                    (m.mode, m.count) = (mode, if mode == 1 { m.count.max(1) } else { 0 });
+                    self.draft = None;
+                    self.sync_modes();
+                    self.remember();
+                }
+            }
+            Message::MacroCount(s) => {
+                if let Some(i) = self.macro_at() {
+                    if let Ok(n) = s.parse::<u8>()
+                        && n >= 1
+                    {
+                        self.state.macros[i].count = n;
+                        self.sync_modes();
+                        self.remember();
+                    }
+                    self.draft = Some((macros::COUNT_FIELD, s));
                 }
             }
             Message::AskReset => {
                 self.dialog = Some(Dialog {
-                    title: "Reset the keyboard?",
-                    body: "Reset all keys on both layers to the factory layout? Your key changes on the keyboard are lost.",
+                    title: "Reset the keyboard?".into(),
+                    body: "Reset all keys on both layers to the factory layout? Your key changes on the keyboard are lost.".into(),
                     yes: "Reset keyboard",
                     then: Message::Confirm,
                 })
@@ -369,8 +589,8 @@ impl App {
             Some(d) => {
                 let card = container(
                     column![
-                        text(d.title).font(SEMIBOLD).size(19),
-                        text(d.body).size(14).color(MUTED),
+                        text(&d.title).font(SEMIBOLD).size(19),
+                        text(&d.body).size(14).color(MUTED),
                         row![
                             space().width(Fill),
                             button(text("Cancel").size(13.5).font(SEMIBOLD)).style(plain).padding([7, 14]).on_press(Message::Cancel),
@@ -420,6 +640,7 @@ impl App {
         let content: Element<Message> = match self.page {
             Page::Keys => self.keys_center(),
             Page::Lighting => self.lighting_center(),
+            Page::Macros => macros::center(self),
             _ => center(text("")).into(),
         };
         container(content).width(Fill).height(Fill).padding(24).into()
@@ -476,6 +697,7 @@ impl App {
         let body: Element<Message> = match self.page {
             Page::Keys => keys::panel(self),
             Page::Lighting => lighting::panel(self),
+            Page::Macros => macros::panel(self),
             _ => space().into(),
         };
         container(body).width(330).height(Fill).padding(18).style(fill(BAR)).into()
@@ -495,13 +717,18 @@ impl App {
     }
 
     fn status(&self) -> Element<'_, Message> {
-        let n = pending(&self.keyboard, &self.edit);
+        let n = self.changes();
         let changes: Element<Message> = match n {
             0 => space().into(),
             1 => text("● 1 change not saved").size(13.5).font(MEDIUM).color(AMBER).into(),
             n => text(format!("● {n} changes not saved")).size(13.5).font(MEDIUM).color(AMBER).into(),
         };
-        let hint = (self.page == Page::Lighting).then_some("Lighting changes show on the keyboard right away.");
+        let hint = match self.page {
+            _ if self.recording => Some("Recording: type the keys, then press Stop."),
+            Page::Lighting => Some("Lighting changes show on the keyboard right away."),
+            Page::Macros => Some("Macros go to the keyboard when you press Save."),
+            _ => None,
+        };
         let notice = text(self.notice.clone().or(hint.map(String::from)).unwrap_or_default()).size(13).color(MUTED);
         container(
             row![

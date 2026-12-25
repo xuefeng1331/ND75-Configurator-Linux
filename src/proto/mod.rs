@@ -4,6 +4,7 @@ pub mod codes;
 pub mod keymap;
 pub mod layout;
 pub mod lighting;
+pub mod hid_usage;
 pub mod macros;
 pub mod screen;
 

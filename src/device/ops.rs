@@ -119,6 +119,10 @@ pub fn set_clock(t: &mut impl Transport, now: LocalTime) -> Result<(), DeviceErr
 
 pub fn write_macros(t: &mut impl Transport, macros: &[Macro]) -> Result<(), DeviceError> {
     let packets = macro_packets(macros);
+    // The packet count travels in one byte, and the address table has room for 100 macros.
+    if packets.len() > 255 || macros.len() > 100 {
+        return Err(DeviceError::TooMuchMacroData);
+    }
     begin(t, proto::MACRO_START)?;
     ask(t, proto::WRITE_MACROS, packets.len() as u8)?;
     for p in &packets {
@@ -254,6 +258,15 @@ mod tests {
         assert_eq!(fake.sent[1], command(0x15, packets.len() as u8));
         assert_eq!(fake.macros, packets);
         assert_eq!(*fake.sent.last().unwrap(), command(0x02, 0));
+    }
+
+    #[test]
+    fn write_macros_refuses_more_than_the_count_byte_holds() {
+        let mut fake = FakeKeyboard::new();
+        let full = Macro { name: "m".into(), events: vec![MacroEvent { usage: 4, down: true, delay_ms: 20 }; 60], mode: 0, count: 0 };
+        let err = write_macros(&mut fake, &vec![full; 40]).unwrap_err();
+        assert!(err.to_string().contains("too much"), "{err}");
+        assert!(fake.sent.is_empty(), "nothing goes to the keyboard");
     }
 
     #[test]

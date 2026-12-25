@@ -19,6 +19,8 @@ pub struct State {
     pub lighting: Vec<Lighting>,
     pub effect: u8,
     pub macros_written_once: bool,
+    /// The macros last saved to the keyboard, which can't be read back: edits are pending until they match.
+    pub macros_on_keyboard: Vec<Macro>,
 }
 
 impl Default for State {
@@ -29,6 +31,7 @@ impl Default for State {
             lighting: (0..EFFECTS.len() as u8).map(Lighting::default_for).collect(),
             effect: 0,
             macros_written_once: false,
+            macros_on_keyboard: vec![],
         }
     }
 }
