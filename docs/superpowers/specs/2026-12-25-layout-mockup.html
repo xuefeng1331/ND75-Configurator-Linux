@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ND75 app: layout options</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Barlow+Semi+Condensed:wght@500;600&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --desk:#1B1F24;   /* app background: blue-graphite desk mat */
+    --panel:#232830;  /* raised surfaces */
+    --line:#343B45;
+    --case:#2E343C;   /* anodised case */
+    --cap:#D9D4C7;    /* PBT alpha caps */
+    --mod:#737B86;    /* grey modifier caps */
+    --ink:#1A1D21;    /* legends */
+    --text:#E7E9EC; --muted:#9AA3AE;
+    --signal:#7FD1C7; /* selection, echoes the keyboard's own teal */
+    --amber:#E6B450;  /* changed but not saved */
+    --page:#E4E5E8;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%}
+  body{font-family:Barlow,Inter,system-ui,sans-serif;background:var(--page);color:#22262B;overflow-y:auto}
+  .page{max-width:1320px;margin:0 auto;padding:36px 28px 80px}
+  .page > h1{font-size:30px;font-weight:600;letter-spacing:-.01em}
+  .page > p.lead{font-size:17px;color:#4A515A;max-width:70ch;margin:8px 0 28px;line-height:1.5}
+  .fixes{display:grid;grid-template-columns:repeat(3,1fr);gap:10px 28px;margin:0 0 40px;padding:20px 24px;background:#fff;border-radius:10px;font-size:15px;line-height:1.45;color:#3A4048}
+  .fixes b{color:#16191D;font-weight:600}
+  .opt{margin-bottom:48px;border-radius:14px;padding:18px;cursor:pointer;border:2px solid transparent;transition:border-color .15s}
+  .opt:hover{border-color:#B8BEC6}
+  .opt.selected{border-color:#2C8C82;background:#fff}
+  .opt:focus-visible{outline:3px solid #2C8C82;outline-offset:3px}
+  .opt h2{font-size:22px;font-weight:600;margin-bottom:4px}
+  .opt h2 span{display:inline-block;width:30px;height:30px;line-height:30px;text-align:center;border-radius:7px;background:#22262B;color:#fff;font-size:16px;margin-right:10px;vertical-align:2px}
+  .opt.selected h2 span{background:#2C8C82}
+  .opt > p{font-size:15.5px;color:#4A515A;max-width:78ch;margin-bottom:14px;line-height:1.5}
+
+  /* ---------- app window ---------- */
+  .win{background:var(--desk);color:var(--text);border-radius:12px;overflow:hidden;box-shadow:0 18px 40px -18px rgba(20,24,30,.55);font-size:14px}
+  .bar{display:flex;align-items:center;gap:14px;height:46px;padding:0 16px;border-bottom:1px solid var(--line);background:#1F242A}
+  .bar .name{font-weight:600;font-size:15px}
+  .dot{width:8px;height:8px;border-radius:50%;background:#5FCB8C;display:inline-block;margin-right:6px}
+  .bar .grow{flex:1}
+  .pill{border:1px solid var(--line);border-radius:7px;padding:5px 10px;color:var(--muted);font-size:13px}
+  .pill b{color:var(--text);font-weight:500}
+  .btn{border-radius:7px;padding:7px 14px;font:600 13.5px Barlow,Inter,sans-serif;border:1px solid var(--line);background:transparent;color:var(--text)}
+  .btn.primary{background:var(--signal);border-color:var(--signal);color:#0F2A27}
+  .changes{color:var(--amber);font-size:13.5px;font-weight:500}
+
+  /* ---------- keyboard ---------- */
+  .kb{position:relative;background:var(--case);border-radius:calc(var(--u)*.32);padding:calc(var(--u)*.32);box-shadow:inset 0 1px 0 rgba(255,255,255,.07),0 10px 24px -12px rgba(0,0,0,.7)}
+  .plate{position:relative;width:calc(var(--u)*16);height:calc(var(--u)*6.25)}
+  .k{position:absolute;padding:2px}
+  .k i{display:block;height:100%;border-radius:calc(var(--u)*.12);background:var(--cap);box-shadow:inset 0 -3px 0 rgba(0,0,0,.18),0 1px 0 rgba(0,0,0,.4);position:relative;font-style:normal;color:var(--ink);font:600 calc(var(--u)*.24) "Barlow Semi Condensed",Barlow,sans-serif;line-height:1.05}
+  .k i::before{content:"";position:absolute;inset:calc(var(--u)*.07) calc(var(--u)*.09) calc(var(--u)*.16);border-radius:calc(var(--u)*.09);background:linear-gradient(#fff3,#fff0 70%)}
+  .k i span{position:absolute;left:calc(var(--u)*.17);top:calc(var(--u)*.13)}
+  .k.m i{background:var(--mod);color:#F1F2F3}
+  .k.sel{z-index:2}
+  .k.sel i{box-shadow:0 0 0 2px var(--desk),0 0 0 4px var(--signal);transform:translateY(-1px)}
+  .k.chg i::after{content:"";position:absolute;right:calc(var(--u)*.12);top:calc(var(--u)*.12);width:calc(var(--u)*.13);height:calc(var(--u)*.13);border-radius:50%;background:var(--amber);box-shadow:0 0 0 1.5px var(--ink)}
+  .k.new i span{color:#0E5E56}
+  .k.m.new i span{color:#C9F3EE}
+  .glow .k i{background:var(--c,#333);color:#0008;box-shadow:inset 0 -3px 0 rgba(0,0,0,.25),0 0 calc(var(--u)*.35) -2px var(--c)}
+
+  /* ---------- option A ---------- */
+  .a-body{display:grid;grid-template-columns:168px 1fr 330px;min-height:560px}
+  .rail{border-right:1px solid var(--line);padding:14px 10px;display:flex;flex-direction:column;gap:3px}
+  .rail a{display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:8px;color:var(--muted);font-weight:500;font-size:15px;text-decoration:none}
+  .rail a svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.7}
+  .rail a.on{background:var(--panel);color:var(--text)}
+  .rail .foot{margin-top:auto;padding:10px 12px;color:var(--muted);font-size:12.5px;line-height:1.5}
+  .canvas{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:24px}
+  .seg{display:inline-flex;background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:3px}
+  .seg b{padding:6px 18px;border-radius:7px;font-weight:500;color:var(--muted)}
+  .seg b.on{background:#3A424D;color:var(--text)}
+  .hint{color:var(--muted);font-size:13.5px}
+  .insp{min-width:0;border-left:1px solid var(--line);background:#1F242A;padding:18px;display:flex;flex-direction:column;gap:14px}
+  .insp h3{font-size:19px;font-weight:600}
+  .insp .sub{color:var(--muted);font-size:13.5px;margin-top:2px}
+  .now{display:flex;gap:8px;align-items:center;justify-content:space-between;background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:10px 12px}
+  .now small{color:var(--muted);font-size:12.5px;display:block}
+  .now b{font-weight:600;font-size:15px}
+  .search{border:1px solid var(--line);border-radius:8px;padding:9px 12px;color:var(--muted);background:var(--desk)}
+  .chips{display:flex;flex-wrap:wrap;gap:6px}
+  .chips b{font-weight:500;font-size:13px;padding:4px 10px;border-radius:20px;border:1px solid var(--line);color:var(--muted)}
+  .chips b.on{background:var(--signal);border-color:var(--signal);color:#0F2A27}
+  .list{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:9px;overflow:hidden}
+  .list div{display:flex;justify-content:space-between;padding:8px 12px;border-top:1px solid var(--line);font-size:14px}
+  .list div:first-child{border-top:0}
+  .list div em{font-style:normal;color:var(--muted);font-size:12.5px}
+  .list div.hl{background:#2A3A3A}
+  .status{display:flex;align-items:center;gap:14px;height:52px;padding:0 16px;border-top:1px solid var(--line);background:#1F242A}
+
+  /* ---------- option B ---------- */
+  .b-top{display:flex;flex-direction:column;align-items:center;gap:14px;padding:22px 24px 18px;border-bottom:1px solid var(--line)}
+  .tabs{display:flex;gap:4px;padding:0 20px;border-bottom:1px solid var(--line);background:#1F242A}
+  .tabs b{padding:13px 16px;font-weight:500;color:var(--muted);border-bottom:2px solid transparent;font-size:15px}
+  .tabs b.on{color:var(--text);border-color:var(--signal)}
+  .picker{display:grid;grid-template-columns:260px 1fr;min-height:250px}
+  .picker .side{border-right:1px solid var(--line);padding:16px;display:flex;flex-direction:column;gap:12px}
+  .grid{padding:16px 20px;display:grid;grid-template-columns:repeat(6,1fr);gap:8px;align-content:start}
+  .grid h4{grid-column:1/-1;font-size:13.5px;color:var(--muted);font-weight:500;margin-top:4px}
+  .tile{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:9px 10px;font-size:13.5px;line-height:1.25}
+  .tile.on{border-color:var(--signal);background:#26393A}
+
+  /* ---------- section previews ---------- */
+  .minis{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:18px}
+  .mini .cap{font-size:15px;color:#3A4048;margin:0 0 8px 2px;line-height:1.45}
+  .mini .win .a-body{grid-template-columns:1fr 250px;min-height:330px}
+  .modes{display:grid;grid-template-columns:1fr 1fr;gap:4px}
+  .modes b{font-weight:500;font-size:12.5px;padding:5px 8px;border-radius:6px;background:var(--panel);color:var(--muted)}
+  .modes b.on{background:var(--signal);color:#0F2A27}
+  .slider{display:flex;flex-direction:column;gap:6px;font-size:13px;color:var(--muted)}
+  .slider div{height:6px;border-radius:3px;background:var(--line);position:relative}
+  .slider div i{position:absolute;left:0;top:0;bottom:0;border-radius:3px;background:var(--signal)}
+  .slider div i::after{content:"";position:absolute;right:-7px;top:-5px;width:16px;height:16px;border-radius:50%;background:#fff}
+  .lcd{width:135px;height:240px;border-radius:10px;border:8px solid #0E1013;background:linear-gradient(160deg,#3B2F63,#B4577A 55%,#F2B880);position:relative;box-shadow:0 0 0 1px var(--line)}
+  .lcd .clock{position:absolute;left:0;right:0;bottom:22px;text-align:center;font:600 30px "Barlow Semi Condensed",sans-serif;color:#fff;text-shadow:0 1px 6px #0006}
+  .frames{display:flex;gap:4px}
+  .frames i{width:22px;height:39px;border-radius:3px;background:linear-gradient(160deg,#3B2F63,#B4577A 55%,#F2B880);opacity:.55}
+  .frames i:first-child{opacity:1;outline:2px solid var(--signal)}
+  .prog{height:8px;border-radius:4px;background:var(--line);overflow:hidden}
+  .prog i{display:block;height:100%;width:62%;background:var(--signal)}
+</style>
+</head>
+<body>
+<div class="page">
+  <h1>Two ways to lay out your ND75 app</h1>
+  <p class="lead">Both use the same pieces. They differ in where the "what should this key do?" list goes. Click the one you like, then tell me in the terminal what to change.</p>
+
+  <div class="fixes">
+    <div><b>One keyboard, not two.</b> The website's second full-size keyboard (with labels like "Cal" and "Shit") becomes a searchable list with real names.</div>
+    <div><b>Main and Fn layers, named.</b> No more "Layer 0" next to an unlabeled radio button.</div>
+    <div><b>You see what you changed.</b> Changed keys get an amber dot, and nothing is written until you press Save to keyboard.</div>
+    <div><b>Each page gets its own space.</b> Screen and Lighting show the screen and the glow, not the key picker.</div>
+    <div><b>No "Click to connect".</b> The app finds the keyboard when it's plugged in, and shows the firmware version at the bottom.</div>
+    <div><b>Your saved setups</b> ("Keyboard profile" on the site) move into one menu at the top.</div>
+  </div>
+
+  <!-- ================= OPTION A ================= -->
+  <div class="opt" data-choice="a-inspector" onclick="toggleSelect(this)" tabindex="0">
+    <h2><span>A</span>Keyboard in the middle, settings on the right</h2>
+    <p>Pages down the left. Click a key and its options open in a panel beside it, so the keyboard stays big and never moves. Every page works the same way: pick something in the middle, change it on the right.</p>
+    <div class="win">
+      <div class="bar"><span class="name">ND75</span><span class="pill">Setup: <b>Everyday</b> ▾</span><span class="grow"></span><span class="pill">Import</span><span class="pill">Export</span></div>
+      <div class="a-body">
+        <nav class="rail">
+          <a class="on"><svg viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h1M9.5 10h1M13 10h1M16.5 10h1M7 14h10"/></svg>Keys</a>
+          <a><svg viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2V16h5v-.1c0-.8.4-1.5 1-2A6 6 0 0 0 12 3z"/></svg>Lighting</a>
+          <a><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M8 9h8M8 12h8M8 15h5"/></svg>Macros</a>
+          <a><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4v4"/></svg>Knob</a>
+          <a><svg viewBox="0 0 24 24"><rect x="7" y="2.5" width="10" height="19" rx="2"/><path d="M10 18h4"/></svg>Screen</a>
+          <div class="foot"><span class="dot"></span>Connected<br>Firmware V1.0</div>
+        </nav>
+        <div class="canvas">
+          <div class="seg"><b class="on">Main layer</b><b>Fn layer</b></div>
+          <div class="kb" style="--u:40px"><div class="plate" data-kb="a"></div></div>
+          <div class="hint">Click a key to change what it does. Shift-click to pick several.</div>
+        </div>
+        <aside class="insp">
+          <div><h3>Caps Lock key</h3><div class="sub">Main layer</div></div>
+          <div class="now"><div><small>Does now</small><b>Caps Lock</b></div><span class="btn">Restore default</span></div>
+          <div class="search">Search, e.g. volume, mouse, macro</div>
+          <div class="chips"><b>Letters &amp; numbers</b><b>F-keys</b><b class="on">Media</b><b>Mouse</b><b>Lighting</b><b>Macros</b><b>Special</b></div>
+          <div class="list">
+            <div><span>Play / Pause</span></div>
+            <div><span>Next track</span></div>
+            <div><span>Previous track</span></div>
+            <div><span>Volume up</span></div>
+            <div><span>Volume down</span></div>
+            <div class="hl"><span>Mute</span><em>on Insert</em></div>
+            <div><span>Calculator</span></div>
+            <div><span>Mail</span></div>
+          </div>
+        </aside>
+      </div>
+      <div class="status"><span class="changes">● 2 changes not saved</span><span class="grow" style="flex:1"></span><span class="btn">Undo all</span><span class="btn primary">Save to keyboard</span></div>
+    </div>
+
+    <div class="minis">
+      <div class="mini">
+        <p class="cap">Lighting in A: the drawing shows the effect, the right panel holds the controls. Changes show on the real keyboard straight away.</p>
+        <div class="win"><div class="a-body">
+          <div class="canvas glow"><div class="kb" style="--u:22px"><div class="plate" data-kb="glow"></div></div><div class="hint">Wave, moving right</div></div>
+          <aside class="insp" style="padding:14px;gap:12px">
+            <div class="modes"><b>Static</b><b>Breathing</b><b>Spectrum</b><b class="on">Wave</b><b>Ripple</b><b>Reactive</b><b>Starlight</b><b>Snowfall</b><b>Rain</b><b>Off</b></div>
+            <div class="slider">Brightness<div><i style="width:70%"></i></div></div>
+            <div class="slider">Speed<div><i style="width:45%"></i></div></div>
+            <div class="seg" style="align-self:flex-start"><b>←</b><b class="on">→</b><b>↑</b><b>↓</b></div>
+          </aside>
+        </div></div>
+      </div>
+      <div class="mini">
+        <p class="cap">Screen in A: a life-size preview of the 135×240 screen, with the frames of your GIF under it.</p>
+        <div class="win"><div class="a-body">
+          <div class="canvas"><div class="lcd"><div class="clock">21:47</div></div><div class="frames"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+          <aside class="insp" style="padding:14px;gap:12px">
+            <div><h3 style="font-size:16px">sunset.gif</h3><div class="sub">48 frames, fits the 60-frame limit</div></div>
+            <span class="btn">Choose another picture</span>
+            <div class="slider">Sending to keyboard, 62%<div class="prog"><i></i></div></div>
+            <div class="now"><div><small>Keyboard clock</small><b>4 min behind</b></div><span class="btn primary">Sync clock</span></div>
+          </aside>
+        </div></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= OPTION B ================= -->
+  <div class="opt" data-choice="b-drawer" onclick="toggleSelect(this)" tabindex="0">
+    <h2><span>B</span>Keyboard on top, options underneath</h2>
+    <p>Closest to the website: the keyboard sits across the top and the pages are tabs below it. The key list is a grid of named tiles, so you see more choices at once. It needs a taller window.</p>
+    <div class="win">
+      <div class="bar"><span class="name">ND75</span><span class="pill">Setup: <b>Everyday</b> ▾</span><span class="grow"></span><span class="dot"></span><span style="color:var(--muted);font-size:13px">Connected, firmware V1.0</span></div>
+      <div class="b-top">
+        <div class="seg"><b class="on">Main layer</b><b>Fn layer</b></div>
+        <div class="kb" style="--u:50px"><div class="plate" data-kb="b"></div></div>
+      </div>
+      <div class="tabs"><b class="on">Keys</b><b>Lighting</b><b>Macros</b><b>Knob</b><b>Screen</b></div>
+      <div class="picker">
+        <div class="side">
+          <div><h3 style="font-size:18px;font-weight:600">Caps Lock key</h3><div class="sub" style="color:var(--muted);font-size:13.5px">Main layer, does Caps Lock</div></div>
+          <div class="search">Search keys</div>
+          <span class="btn" style="align-self:flex-start">Restore default</span>
+        </div>
+        <div class="grid">
+          <h4>Media</h4>
+          <div class="tile">Play / Pause</div><div class="tile">Next track</div><div class="tile">Previous track</div><div class="tile">Volume up</div><div class="tile">Volume down</div><div class="tile on">Mute</div>
+          <h4>Mouse</h4>
+          <div class="tile">Left click</div><div class="tile">Right click</div><div class="tile">Middle click</div><div class="tile">Scroll up</div><div class="tile">Scroll down</div><div class="tile">Move left</div>
+          <h4>Lighting</h4>
+          <div class="tile">Brighter</div><div class="tile">Dimmer</div><div class="tile">Next effect</div><div class="tile">Faster</div><div class="tile">Slower</div><div class="tile">Lights on / off</div>
+        </div>
+      </div>
+      <div class="status"><span class="changes">● 2 changes not saved</span><span style="flex:1"></span><span class="btn">Undo all</span><span class="btn primary">Save to keyboard</span></div>
+    </div>
+  </div>
+</div>
+
+<script>
+// ND75 layout, measured from the website's drawing: [legend, x, width, mod?]
+const R=[
+ [0,[["Esc",0,1,1],["F1",1.3],["F2",2.3],["F3",3.3],["F4",4.3],["F5",5.55],["F6",6.55],["F7",7.55],["F8",8.55],["F9",9.8],["F10",10.8],["F11",11.8],["F12",12.8],["Del",14,1,1],["Ins",15,1,1]]],
+ [1.25,[["~ `",0],["! 1",1],["@ 2",2],["# 3",3],["$ 4",4],["% 5",5],["^ 6",6],["& 7",7],["* 8",8],["( 9",9],[") 0",10],["_ -",11],["+ =",12],["Backspace",13,2,1],["PgUp",15,1,1]]],
+ [2.25,[["Tab",0,1.5,1],["Q",1.5],["W",2.5],["E",3.5],["R",4.5],["T",5.5],["Y",6.5],["U",7.5],["I",8.5],["O",9.5],["P",10.5],["{ [",11.5],["} ]",12.5],["| \\",13.5,1.5],["PgDn",15,1,1]]],
+ [3.25,[["Caps",0,1.75,1],["A",1.75],["S",2.75],["D",3.75],["F",4.75],["G",5.75],["H",6.75],["J",7.75],["K",8.75],["L",9.75],[": ;",10.75],["\" '",11.75],["Enter",12.75,2.25,1]]],
+ [4.25,[["Shift",0,2.25,1],["Z",2.25],["X",3.25],["C",4.25],["V",5.25],["B",6.25],["N",7.25],["M",8.25],["< ,",9.25],["> .",10.25],["? /",11.25],["Shift",12.25,1.75,1],["↑",14,1,1]]],
+ [5.25,[["Ctrl",0,1.5,1],["Win",1.5,1,1],["Alt",2.5,1.5,1],["",4,5.75],["Fn",9.75,1.25,1],["Ctrl",11,1.25,1],["←",13,1,1],["↓",14,1,1],["→",15,1,1]]],
+];
+const hue=x=>`hsl(${(x*24+170)%360} 80% 62%)`;
+document.querySelectorAll("[data-kb]").forEach(p=>{
+  const mode=p.dataset.kb, u=parseFloat(getComputedStyle(p.parentNode).getPropertyValue("--u"));
+  R.forEach(([y,keys])=>keys.forEach(([t,x,w=1,m])=>{
+    const d=document.createElement("div");
+    d.className="k"+(m?" m":"");
+    let label=t;
+    if(mode!=="glow"){
+      if(t==="Caps") d.classList.add("sel");
+      if(t==="Ins"){label="Mute";d.classList.add("chg","new");}
+      if(t==="Ctrl"&&x===11){label="Macro 1";d.classList.add("chg","new");}
+    }
+    d.style.cssText=`left:${x*u}px;top:${y*u}px;width:${w*u}px;height:${u}px`;
+    if(mode==="glow"){d.style.setProperty("--c",hue(x+y*.6));label=""}
+    const parts=label.split(" ");
+    d.innerHTML=`<i><span>${parts.length===2&&label.length<=3?parts[0]+"<br>"+parts[1]:label}</span></i>`;
+    p.appendChild(d);
+  }));
+});
+</script>
+</body>
+</html>
