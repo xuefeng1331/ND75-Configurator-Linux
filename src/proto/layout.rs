@@ -21,6 +21,11 @@ impl PhysKey {
     pub fn index(&self) -> usize {
         self.page as usize * 16 + self.slot as usize
     }
+
+    /// The Fn key switches layers in the firmware and can't be changed; ISO-only keys don't exist here.
+    pub fn changeable(&self) -> bool {
+        !self.iso && self.id != "fn"
+    }
 }
 
 #[rustfmt::skip]

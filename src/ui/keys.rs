@@ -3,7 +3,6 @@
 use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
 use iced::{Alignment, Element, Fill};
 
-use super::board::changeable;
 use super::style::*;
 use super::{App, Message, index};
 use crate::proto::codes::{CHOICES, Category, label, matches};
@@ -11,7 +10,7 @@ use crate::proto::{Action, KEYS, Layer, LayerId, PhysKey};
 
 /// Puts `a` on every selected key (indices into KEYS) that can be changed.
 pub fn apply(edit: &mut Layer, keys: &[usize], a: Action) {
-    for k in keys.iter().map(|&i| &KEYS[i]).filter(|k| changeable(k)) {
+    for k in keys.iter().map(|&i| &KEYS[i]).filter(|k| k.changeable()) {
         edit.0[k.index()] = a;
     }
 }

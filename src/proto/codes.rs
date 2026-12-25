@@ -91,7 +91,7 @@ const MEDIA: &[(u16, &str, &str)] = &[
     (0x227, "Web refresh", "browser reload"), (0x22A, "Favourites", "browser bookmarks"),
 ];
 
-const MOUSE: &[(u8, u8, &str)] = &[
+pub const MOUSE: &[(u8, u8, &str)] = &[
     (1, 0x01, "Left click"), (1, 0x02, "Right click"), (1, 0x04, "Middle click"), (1, 0x08, "Forward button"),
     (1, 0x10, "Back button"), (3, 0xFF, "Scroll up"), (3, 0x01, "Scroll down"),
 ];

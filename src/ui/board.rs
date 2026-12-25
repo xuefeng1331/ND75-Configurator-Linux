@@ -37,11 +37,6 @@ fn dark(k: &PhysKey) -> bool {
     !matches!(k.default, Action::Key { mods: 0, usage: 0x04..=0x27 | 0x2C..=0x38 | 0x3A..=0x3D | 0x42..=0x45 })
 }
 
-/// The Fn key switches layers in the firmware and can't be changed.
-pub fn changeable(k: &PhysKey) -> bool {
-    !k.iso && k.id != "fn"
-}
-
 fn cap_rect(k: &PhysKey, u: f32) -> Rectangle {
     Rectangle::new(Point::new((RIM + k.x) * u + 2.0, (RIM + k.y) * u + 2.0), Size::new(k.w * u - 4.0, u - 4.0))
 }
@@ -72,7 +67,7 @@ impl Board<'_> {
     fn key_at(&self, bounds: Rectangle, cursor: mouse::Cursor) -> Option<usize> {
         let p = cursor.position_in(bounds)?;
         let u = unit_for(bounds.size());
-        KEYS.iter().position(|k| changeable(k) && cap_rect(k, u).contains(p))
+        KEYS.iter().position(|k| k.changeable() && cap_rect(k, u).contains(p))
     }
 
     /// What a key's legend says now, and whether that differs from what's printed on it.

@@ -201,9 +201,16 @@ fn index(id: LayerId) -> usize {
     }
 }
 
-/// A setup's two layers, in the form `edit` holds them.
-fn setup_layers(s: &store::Setup) -> [Option<Layer>; 2] {
-    [Some(s.layer(LayerId::Main)), Some(s.layer(LayerId::Fn))]
+/// A setup's two layers, in the form `edit` holds them. Only keys the user can change come from the
+/// setup; every other slot (the Fn key, unused slots, the trailer) keeps what the keyboard holds.
+fn setup_layers(s: &store::Setup, keyboard: &[Option<Layer>; 2]) -> [Option<Layer>; 2] {
+    [LayerId::Main, LayerId::Fn].map(|id| {
+        let (from, mut layer) = (s.layer(id), keyboard[index(id)].clone().unwrap_or_else(Layer::defaults));
+        for k in crate::proto::KEYS.iter().filter(|k| k.changeable()) {
+            layer.0[k.index()] = from.0[k.index()];
+        }
+        Some(layer)
+    })
 }
 
 /// How many key slots differ from what the keyboard holds, over the layers that were read.
@@ -351,7 +358,7 @@ impl App {
 
     /// Puts a setup's keys and macros in as changes not saved yet; `how` is "Loaded" or "Imported".
     fn load_setup(&mut self, s: &store::Setup, how: &str) {
-        self.edit = setup_layers(s);
+        self.edit = setup_layers(s, &self.keyboard);
         self.state.macros = s.macros.clone();
         (self.macro_sel, self.recording, self.draft, self.drag) = (0, false, None, None);
         self.selected.clear();
@@ -1211,13 +1218,25 @@ mod tests {
     }
 
     #[test]
+    fn a_setup_never_changes_the_fn_key_or_the_trailer() {
+        let fn_key = crate::proto::KEYS.iter().find(|k| k.id == "fn").unwrap().index();
+        let mut main = Layer::defaults();
+        main.0[fn_key] = Action::Key { mods: 0, usage: 4 };
+        main.0[143] = Action::Key { mods: 0, usage: 5 };
+        let setup = store::Setup::new("Odd".into(), &main, &main, vec![]);
+        let keyboard = [Some(Layer::defaults()), Some(Layer::defaults())];
+        let loaded = setup_layers(&setup, &keyboard);
+        assert_eq!(pending(&keyboard, &loaded), 0);
+    }
+
+    #[test]
     fn setup_load_marks_pending() {
         let mut main = Layer::defaults();
         main.0[1] = Action::Media(0xE2);
         main.0[20] = Action::Key { mods: 1, usage: 6 };
         let setup = store::Setup::new("Games".into(), &main, &Layer::defaults(), vec![]);
         let keyboard = [Some(Layer::defaults()), Some(Layer::defaults())];
-        assert_eq!(pending(&keyboard, &setup_layers(&setup)), 2);
+        assert_eq!(pending(&keyboard, &setup_layers(&setup, &keyboard)), 2);
     }
 
     #[test]

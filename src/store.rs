@@ -108,6 +108,13 @@ pub fn import_setup(path: &Path) -> Result<Setup, String> {
     if s.main.len() != 144 || s.fn_.len() != 144 {
         return Err("This setup file is damaged: a layer doesn't have 144 slots.".into());
     }
+    for (slots, layer) in [(&s.main, "main layer"), (&s.fn_, "Fn layer")] {
+        for k in crate::proto::KEYS.iter().filter(|k| k.changeable()) {
+            if !known(Action::decode(slots[k.index()]), s.macros.len()) {
+                return Err(format!("This setup file gives the {} key on the {layer} a setting this app doesn't know.", k.legend));
+            }
+        }
+    }
     // The keyboard's macro area has room for 100 addresses, and each macro for MAX_EVENTS events.
     if s.macros.len() > 100 || s.macros.iter().any(|m| m.events.len() > crate::proto::macros::MAX_EVENTS) {
         return Err("This setup file has more macros or key events than the keyboard can hold.".into());
@@ -115,9 +122,40 @@ pub fn import_setup(path: &Path) -> Result<Setup, String> {
     Ok(s)
 }
 
+/// Whether the app could have put this action on a key itself.
+fn known(a: Action, macros: usize) -> bool {
+    match a {
+        Action::Default | Action::Key { .. } | Action::Media(_) => true,
+        Action::Mouse { kind, value } => crate::proto::codes::MOUSE.iter().any(|m| (m.0, m.1) == (kind, value)),
+        Action::Macro { index, mode, .. } => (index as usize) < macros && mode <= 4,
+        Action::Raw(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_refuses_settings_the_app_does_not_know() {
+        use crate::proto::KEYS;
+        let dir = std::env::temp_dir().join(format!("nd75-import-unknown-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let esc = KEYS.iter().find(|k| k.id == "esc").unwrap().index();
+        let bad = [
+            Action::Raw([0xEE, 1, 2, 3]),
+            Action::Mouse { kind: 9, value: 9 },
+            Action::Macro { index: 0, mode: 0, count: 0 }, // the file holds no macros
+        ];
+        for (i, a) in bad.into_iter().enumerate() {
+            let mut main = Layer::defaults();
+            main.0[esc] = a;
+            let path = dir.join(format!("bad{i}.json"));
+            export_setup(&path, &Setup::new("Bad".into(), &main, &Layer::defaults(), vec![])).unwrap();
+            assert!(import_setup(&path).is_err(), "{a:?} was accepted");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn import_refuses_more_events_than_the_keyboard_holds() {
