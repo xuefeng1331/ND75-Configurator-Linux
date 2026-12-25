@@ -1,5 +1,6 @@
 //! The ND75's configuration protocol, as the website (nd75.chilkey.com) speaks it. No I/O here.
 
+pub mod codes;
 pub mod keymap;
 pub mod layout;
 
