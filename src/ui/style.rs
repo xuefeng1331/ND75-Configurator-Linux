@@ -116,3 +116,42 @@ pub fn primary(_: &Theme, status: button::Status) -> button::Style {
         ..Default::default()
     }
 }
+
+/// Category chip in the key picker.
+pub fn chip(on: bool) -> impl Fn(button::Status) -> button::Style {
+    move |status| button::Style {
+        background: Some(if on { lift(SIGNAL, status) } else { lift(Color::TRANSPARENT, status) }.into()),
+        text_color: if on { ON_SIGNAL } else { MUTED },
+        border: Border { color: if on { SIGNAL } else { LINE }, width: 1.0, radius: 20.0.into() },
+        ..Default::default()
+    }
+}
+
+/// A row in a list; `here` marks the current choice.
+pub fn list_row(here: bool) -> impl Fn(button::Status) -> button::Style {
+    move |status| button::Style {
+        background: Some(lift(if here { hex(0x2A3A3A) } else { Color::TRANSPARENT }, status).into()),
+        text_color: TEXT,
+        border: Border::default(),
+        ..Default::default()
+    }
+}
+
+pub fn danger(_: &Theme, status: button::Status) -> button::Style {
+    button::Style {
+        background: Some(lift(DANGER, status).into()),
+        text_color: hex(0x2A0F0A),
+        border: Border { radius: 7.0.into(), ..Default::default() },
+        ..Default::default()
+    }
+}
+
+/// The confirmation dialog's box.
+pub fn dialog(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(PANEL.into()),
+        border: Border { color: LINE, width: 1.0, radius: 12.0.into() },
+        shadow: iced::Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.5), offset: iced::Vector::new(0.0, 8.0), blur_radius: 24.0 },
+        ..Default::default()
+    }
+}

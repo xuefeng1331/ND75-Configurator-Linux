@@ -1,15 +1,17 @@
 //! The app window: mockup A (pages on the left, keyboard in the middle, settings on the right).
 
 mod board;
+mod keys;
 mod style;
 
 use std::time::Duration;
 
-use iced::widget::{button, canvas, center, column, container, responsive, row, space, text};
+use iced::widget::{button, canvas, center, column, container, opaque, responsive, row, space, stack, text};
 use iced::{Alignment, Element, Fill, Size, Subscription, Task, clipboard, window};
 
 use crate::device::DeviceError;
-use crate::proto::{Layer, LayerId};
+use crate::proto::codes::Category;
+use crate::proto::{Action, Layer, LayerId};
 use crate::store::{self, State};
 use crate::worker::{Conn, Job, Reply, Worker};
 use board::Board;
@@ -32,6 +34,24 @@ pub enum Message {
     KeyClicked { key: usize, add: bool },
     UndoAll,
     CopyCommand,
+    Search(String),
+    Category(Category),
+    /// Put this action on the selected keys.
+    Pick(Action),
+    Save,
+    Saved(Result<(), DeviceError>),
+    AskReset,
+    Confirm,
+    Cancel,
+    ResetDone(Result<(), DeviceError>),
+}
+
+/// A question that needs a yes before something hard to undo.
+struct Dialog {
+    title: &'static str,
+    body: &'static str,
+    yes: &'static str,
+    then: Message,
 }
 
 struct App {
@@ -50,6 +70,11 @@ struct App {
     selected: Vec<usize>,
     state: State,
     notice: Option<String>,
+    search: String,
+    category: Category,
+    dialog: Option<Dialog>,
+    /// A write is on its way; Save waits.
+    saving: bool,
 }
 
 const RULE: &str = include_str!("../../assets/70-nd75.rules");
@@ -109,6 +134,10 @@ impl App {
             selected: vec![],
             state: store::load(&store::config_dir()),
             notice: None,
+            search: String::new(),
+            category: Category::LettersNumbers,
+            dialog: None,
+            saving: false,
         };
         let probe = app.ask(Job::Probe);
         (app, probe)
@@ -179,6 +208,87 @@ impl App {
                 self.notice = None;
             }
             Message::CopyCommand => return clipboard::write(udev_command()),
+            Message::Search(s) => self.search = s,
+            Message::Category(c) => {
+                self.category = c;
+                self.search.clear();
+            }
+            Message::Pick(a) => {
+                if let Some(edit) = &mut self.edit[index(self.layer)] {
+                    keys::apply(edit, &self.selected, a);
+                }
+            }
+            Message::Save => {
+                let jobs = keys::layers_to_save(&self.keyboard, &self.edit);
+                if jobs.is_empty() || self.saving {
+                    return Task::none();
+                }
+                self.saving = true;
+                self.notice = Some("Saving…".into());
+                let worker = self.worker.clone();
+                return Task::perform(
+                    async move {
+                        for (id, layer) in jobs {
+                            if let Reply::Done(Err(e)) = worker.request(Job::WriteLayer(id, layer)).await {
+                                return Err(e);
+                            }
+                        }
+                        Ok(())
+                    },
+                    Message::Saved,
+                );
+            }
+            Message::Saved(result) => {
+                self.saving = false;
+                match result {
+                    // Read back, so the screen shows what the keyboard really holds now.
+                    Ok(()) => {
+                        self.notice = Some("Saved to keyboard".into());
+                        self.reading = true;
+                        return self.ask(Job::ReadAll);
+                    }
+                    Err(e) => self.notice = Some(format!("Couldn't save: {e}")),
+                }
+            }
+            Message::AskReset => {
+                self.dialog = Some(Dialog {
+                    title: "Reset the keyboard?",
+                    body: "Reset all keys on both layers to the factory layout? Your key changes on the keyboard are lost.",
+                    yes: "Reset keyboard",
+                    then: Message::Confirm,
+                })
+            }
+            Message::Cancel => self.dialog = None,
+            Message::Confirm => {
+                self.dialog = None;
+                self.saving = true;
+                self.notice = Some("Resetting…".into());
+                let worker = self.worker.clone();
+                return Task::perform(
+                    async move {
+                        for id in [LayerId::Main, LayerId::Fn] {
+                            if let Reply::Done(Err(e)) = worker.request(Job::WriteLayer(id, Layer::defaults())).await {
+                                return Err(e);
+                            }
+                        }
+                        Ok(())
+                    },
+                    Message::ResetDone,
+                );
+            }
+            Message::ResetDone(result) => {
+                self.saving = false;
+                match result {
+                    Ok(()) => {
+                        self.notice = Some("The keyboard is back to its factory layout".into());
+                        self.edit = [None, None];
+                        self.selected.clear();
+                        self.reading = true;
+                        return self.ask(Job::ReadAll);
+                    }
+                    Err(e) => self.notice = Some(format!("Couldn't reset: {e}")),
+                }
+            }
         }
         Task::none()
     }
@@ -205,7 +315,30 @@ impl App {
             Conn::NoPermission => self.away(DeviceError::NoPermission, true),
         };
 
-        column![top, hrule(), row![self.rail(), vrule(), middle].height(Fill), hrule(), self.status()].into()
+        let base = column![top, hrule(), row![self.rail(), vrule(), middle].height(Fill), hrule(), self.status()];
+        match &self.dialog {
+            None => base.into(),
+            Some(d) => {
+                let card = container(
+                    column![
+                        text(d.title).font(SEMIBOLD).size(19),
+                        text(d.body).size(14).color(MUTED),
+                        row![
+                            space().width(Fill),
+                            button(text("Cancel").size(13.5).font(SEMIBOLD)).style(plain).padding([7, 14]).on_press(Message::Cancel),
+                            button(text(d.yes).size(13.5).font(SEMIBOLD)).style(danger).padding([7, 14]).on_press(d.then.clone()),
+                        ]
+                        .spacing(10),
+                    ]
+                    .spacing(14),
+                )
+                .max_width(440)
+                .padding(22)
+                .style(dialog);
+                let scrim = container(center(card)).style(fill(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.45)));
+                stack![base, opaque(scrim)].into()
+            }
+        }
     }
 
     fn rail(&self) -> Element<'_, Message> {
@@ -273,7 +406,10 @@ impl App {
     }
 
     fn inspector(&self) -> Element<'_, Message> {
-        let body = text("Click a key to change what it does.").size(13.5).color(MUTED);
+        let body: Element<Message> = match self.page {
+            Page::Keys => keys::panel(self),
+            _ => space().into(),
+        };
         container(body).width(330).height(Fill).padding(18).style(fill(BAR)).into()
     }
 
@@ -304,7 +440,10 @@ impl App {
                 notice,
                 space().width(Fill),
                 button(text("Undo all").size(13.5).font(SEMIBOLD)).style(plain).padding([7, 14]).on_press_maybe((n > 0).then_some(Message::UndoAll)),
-                button(text("Save to keyboard").size(13.5).font(SEMIBOLD)).style(primary).padding([7, 14]),
+                button(text("Save to keyboard").size(13.5).font(SEMIBOLD))
+                    .style(primary)
+                    .padding([7, 14])
+                    .on_press_maybe((n > 0 && self.connected() && !self.saving).then_some(Message::Save)),
             ]
             .spacing(14)
             .align_y(Alignment::Center),
