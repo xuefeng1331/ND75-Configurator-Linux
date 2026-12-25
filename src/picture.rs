@@ -57,9 +57,21 @@ pub fn load(path: &Path) -> Result<Picture, String> {
 
 /// Scale each frame to cover the screen, then crop; `offset` pans the crop from -1 (left/top) to 1 (right/bottom).
 pub fn render(p: &Picture, offset: (f32, f32)) -> (Vec<Vec<u8>>, Vec<u8>) {
-    let frames = p.frames.iter().map(|f| cover(f, offset).into_raw()).collect();
-    let delays = p
-        .delays_ms
+    let frames = p
+        .frames
+        .iter()
+        .map(|f| {
+            let s = scaled(f);
+            let (x, y) = crop_origin(s.dimensions(), offset);
+            imageops::crop_imm(&s, x, y, W as u32, H as u32).to_image().into_raw()
+        })
+        .collect();
+    (frames, delays(p))
+}
+
+/// Each frame's delay in the screen's 2 ms units.
+pub fn delays(p: &Picture) -> Vec<u8> {
+    p.delays_ms
         .iter()
         .map(|&ms| match (p.frames.len(), ms) {
             (1, _) => 0,
@@ -67,18 +79,21 @@ pub fn render(p: &Picture, offset: (f32, f32)) -> (Vec<Vec<u8>>, Vec<u8>) {
             (_, ms) if ms <= 10 => 50,
             (_, ms) => (ms / 2).clamp(1, 255) as u8,
         })
-        .collect();
-    (frames, delays)
+        .collect()
 }
 
-fn cover(img: &RgbaImage, (px, py): (f32, f32)) -> RgbaImage {
+/// A frame scaled to just cover the screen, not cropped yet.
+pub fn scaled(img: &RgbaImage) -> RgbaImage {
     let (w, h) = (img.width() as f32, img.height() as f32);
     let scale = (W as f32 / w).max(H as f32 / h);
     let (sw, sh) = (((w * scale).round() as u32).max(W as u32), ((h * scale).round() as u32).max(H as u32));
-    let scaled = imageops::resize(img, sw, sh, FilterType::CatmullRom);
-    let pan = |spare: u32, p: f32| ((spare as f32 / 2.0) * (1.0 + p.clamp(-1.0, 1.0))).round() as u32;
-    let (x, y) = (pan(sw - W as u32, px), pan(sh - H as u32, py));
-    imageops::crop_imm(&scaled, x.min(sw - W as u32), y.min(sh - H as u32), W as u32, H as u32).to_image()
+    imageops::resize(img, sw, sh, FilterType::CatmullRom)
+}
+
+/// Where the crop starts in a scaled frame of `size`.
+pub fn crop_origin((sw, sh): (u32, u32), (px, py): (f32, f32)) -> (u32, u32) {
+    let pan = |spare: u32, p: f32| (((spare as f32 / 2.0) * (1.0 + p.clamp(-1.0, 1.0))).round() as u32).min(spare);
+    (pan(sw - W as u32, px), pan(sh - H as u32, py))
 }
 
 #[cfg(test)]

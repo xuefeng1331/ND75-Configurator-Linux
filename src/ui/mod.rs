@@ -2,6 +2,7 @@
 
 mod board;
 mod color;
+mod screen;
 mod keys;
 mod lighting;
 mod macros;
@@ -68,6 +69,15 @@ pub enum Message {
     MacroEvenMs(String),
     /// Save after the first-time macro warning was accepted.
     SaveNow,
+    ChoosePicture,
+    OriginalPicture,
+    /// None when the file dialog was closed without a choice.
+    PictureLoaded(Option<Result<std::sync::Arc<screen::Loaded>, String>>),
+    Pan((f32, f32)),
+    SendPicture,
+    PictureSent(Result<(), DeviceError>),
+    SyncClock,
+    ClockSet(Result<(), DeviceError>),
     DragStart(usize),
     DragOver(usize),
     DragEnd,
@@ -121,6 +131,14 @@ struct App {
     drag: Option<usize>,
     /// The key the "Add key down / up" buttons add.
     add_key: u8,
+    screen: Option<std::sync::Arc<screen::Loaded>>,
+    /// Where the crop sits, -1..1 each way.
+    screen_offset: (f32, f32),
+    /// "Opening…" while a picture is being read.
+    screen_loading: Option<&'static str>,
+    screen_error: Option<String>,
+    /// Chunks in the picture being sent.
+    sending: Option<usize>,
 }
 
 
@@ -196,6 +214,11 @@ impl App {
             writing_macros: None,
             drag: None,
             add_key: 0x04,
+            screen: None,
+            screen_offset: (0.0, 0.0),
+            screen_loading: None,
+            screen_error: None,
+            sending: None,
         };
         let probe = app.ask(Job::Probe);
         (app, probe)
@@ -212,7 +235,7 @@ impl App {
     fn subscription(&self) -> Subscription<Message> {
         use iced::keyboard::{Event as Key, key::Physical};
         let mut subs = vec![iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick)];
-        if self.page == Page::Lighting {
+        if matches!(self.page, Page::Lighting | Page::Screen) {
             subs.push(iced::time::every(Duration::from_millis(33)).map(Message::Frame));
         }
         if self.drag.is_some() {
@@ -509,6 +532,72 @@ impl App {
                     self.remember();
                 }
             }
+            Message::ChoosePicture | Message::OriginalPicture => {
+                self.screen_loading = Some("Opening…");
+                self.screen_error = None;
+                let original = matches!(message, Message::OriginalPicture);
+                return Task::perform(
+                    async move {
+                        let (path, name) = if original {
+                            (screen::original()?, "Original picture".to_string())
+                        } else {
+                            let file = rfd::AsyncFileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "gif"]).pick_file().await?;
+                            (file.path().to_path_buf(), file.file_name())
+                        };
+                        screen::in_background(move || screen::open(&path, name).map(std::sync::Arc::new)).await
+                    },
+                    Message::PictureLoaded,
+                );
+            }
+            Message::PictureLoaded(result) => {
+                self.screen_loading = None;
+                match result {
+                    Some(Ok(p)) => (self.screen, self.screen_offset) = (Some(p), (0.0, 0.0)),
+                    Some(Err(e)) => self.screen_error = Some(e),
+                    None => {}
+                }
+            }
+            Message::Pan(offset) => self.screen_offset = offset,
+            Message::SendPicture => {
+                if let (Some(p), true, None) = (self.screen.clone(), self.connected(), self.sending) {
+                    self.sending = Some(screen::chunk_count(p.picture.frames.len()));
+                    self.worker.progress.store(0, std::sync::atomic::Ordering::Relaxed);
+                    self.notice = None;
+                    let (offset, worker) = (self.screen_offset, self.worker.clone());
+                    return Task::perform(
+                        async move {
+                            let chunks = screen::in_background(move || screen::chunks(&p.picture, offset)).await.unwrap_or_default();
+                            match worker.request(Job::Upload(chunks)).await {
+                                Reply::Done(r) => r,
+                                _ => Ok(()),
+                            }
+                        },
+                        Message::PictureSent,
+                    );
+                }
+            }
+            Message::PictureSent(result) => {
+                self.sending = None;
+                self.notice = Some(match result {
+                    Ok(()) => "Picture sent to the keyboard".into(),
+                    Err(e) => format!("Couldn't send the picture: {e}"),
+                });
+            }
+            Message::SyncClock => {
+                return Task::perform(self.worker.request(Job::SetClock), |r| {
+                    Message::ClockSet(match r {
+                        Reply::Done(r) => r,
+                        _ => Ok(()),
+                    })
+                });
+            }
+            Message::ClockSet(result) => {
+                let now = crate::proto::local_now();
+                self.notice = Some(match result {
+                    Ok(()) => format!("Clock set to {:02}:{:02}", now.hour, now.minute),
+                    Err(e) => format!("Couldn't set the clock: {e}"),
+                });
+            }
             Message::DragStart(k) => {
                 if !self.recording {
                     (self.drag, self.draft) = (Some(k), None);
@@ -722,7 +811,7 @@ impl App {
             Page::Keys => self.keys_center(),
             Page::Lighting => self.lighting_center(),
             Page::Macros => macros::center(self),
-            _ => center(text("")).into(),
+            Page::Screen => screen::center(self),
         };
         container(content).width(Fill).height(Fill).padding(24).into()
     }
@@ -774,7 +863,7 @@ impl App {
             Page::Keys => keys::panel(self),
             Page::Lighting => lighting::panel(self),
             Page::Macros => macros::panel(self),
-            _ => space().into(),
+            Page::Screen => screen::panel(self),
         };
         container(body).width(330).height(Fill).padding(18).style(fill(BAR)).into()
     }
@@ -803,6 +892,7 @@ impl App {
             _ if self.recording => Some("Recording: type the keys, then press Stop."),
             Page::Lighting => Some("Lighting changes show on the keyboard right away."),
             Page::Macros => Some("Macros go to the keyboard when you press Save."),
+            Page::Screen => Some("The picture goes to the keyboard when you press Send to keyboard."),
             _ => None,
         };
         let notice = text(self.notice.clone().or(hint.map(String::from)).unwrap_or_default()).size(13).color(MUTED);
