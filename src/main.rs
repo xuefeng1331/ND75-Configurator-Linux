@@ -1,6 +1,7 @@
 mod device;
 mod dump;
 mod proto;
+mod store;
 
 const HELP: &str = "usage: nd75            open the app\n       nd75 --dump     print what the keyboard reports, change nothing";
 
