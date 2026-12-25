@@ -3,12 +3,14 @@
 use std::time::Instant;
 
 use iced::keyboard::key::Code;
-use iced::widget::{button, column, container, radio, row, scrollable, space, text, text_input};
-use iced::{Alignment, Element, Fill};
+use std::sync::LazyLock;
+
+use iced::widget::{button, column, container, mouse_area, pick_list, radio, row, scrollable, space, text, text_input};
+use iced::{Alignment, Element, Fill, mouse};
 
 use super::style::*;
 use super::{App, Message};
-use crate::proto::codes::label;
+use crate::proto::codes::{CHOICES, label};
 use crate::proto::hid_usage::usage_for;
 use crate::proto::macros::{MAX_EVENTS, Macro, MacroEvent};
 use crate::proto::{Action, Layer};
@@ -19,6 +21,34 @@ const MODES: [&str; 5] = ["Play once", "Play several times", "Stop when pressed 
 /// Draft field ids of the play count and the even pause (delay fields use their event's index).
 pub const COUNT_FIELD: usize = usize::MAX;
 pub const EVEN_FIELD: usize = usize::MAX - 1;
+
+/// A key the "Add" row can add, shown by name in its list.
+#[derive(Clone, Copy, PartialEq)]
+pub struct KeyChoice(u8);
+
+impl std::fmt::Display for KeyChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&key_name(self.0))
+    }
+}
+
+/// Every plain key and modifier from the Keys page's list, as keyboard usages.
+static KEY_CHOICES: LazyLock<Vec<KeyChoice>> = LazyLock::new(|| {
+    CHOICES
+        .iter()
+        .filter_map(|c| match c.action {
+            Action::Key { mods: 0, usage } if usage != 0 => Some(KeyChoice(usage)),
+            Action::Key { mods, usage: 0 } if mods.count_ones() == 1 => Some(KeyChoice(0xE0 + mods.trailing_zeros() as u8)),
+            _ => None,
+        })
+        .collect()
+});
+
+/// Six dots: the handle a row is dragged by.
+fn grip<'a>() -> Element<'a, Message> {
+    let dot = || -> Element<'a, Message> { container(space().width(3).height(3)).style(fill(MUTED)).into() };
+    column((0..3).map(|_| row![dot(), dot()].spacing(3).into())).spacing(3).into()
+}
 
 /// "A", "Left Shift": the name of a recorded key.
 fn key_name(usage: u8) -> String {
@@ -79,18 +109,28 @@ pub fn center(app: &App) -> Element<'_, Message> {
             None if editing => number(app, k, e.delay_ms, move |s| Message::EventDelay(k, s)),
             None => fixed(e.delay_ms),
         };
-        row![
+        let mut handle = mouse_area(container(grip()).padding([6, 4]));
+        if editing {
+            handle = handle.on_press(Message::DragStart(k)).interaction(mouse::Interaction::Grab);
+        }
+        let line = row![
+            handle,
             text(if e.down { "Key down" } else { "Key up" }).size(13).color(if e.down { SIGNAL } else { MUTED }).width(72),
             text(key_name(e.usage)).size(14).font(MEDIUM).width(Fill),
-            text("then wait").size(13).color(MUTED),
+            text("Delay time").size(13).color(MUTED),
             delay,
             text("ms").size(13).color(MUTED),
             button(text("×").size(17)).style(plain).padding([0, 8]).on_press_maybe(editing.then_some(Message::EventDelete(k))),
         ]
         .spacing(10)
         .align_y(Alignment::Center)
-        .padding([4, 12])
-        .into()
+        .padding([2, 12]);
+        let held = app.drag == Some(k);
+        let mut area = mouse_area(container(line).style(move |t| if held { fill(SEG_ON)(t) } else { container::Style::default() })).on_enter(Message::DragOver(k));
+        if app.drag.is_some() {
+            area = area.interaction(mouse::Interaction::Grabbing);
+        }
+        area.into()
     });
     let events: Element<Message> = if m.events.is_empty() {
         let why = if app.recording { "Press the keys you want the macro to type." } else { "Nothing recorded yet. Press Record, then type the keys." };
@@ -103,12 +143,25 @@ pub fn center(app: &App) -> Element<'_, Message> {
         Some(note) => format!("{count}. {note}"),
         None => count,
     };
+    let stuck: Vec<String> = unreleased(&m.events).into_iter().map(|i| key_name(m.events[i].usage)).collect();
+    let warning = (!stuck.is_empty()).then(|| text(format!("No key up after the last key down of {}: it stays held down after the macro.", stuck.join(", "))).size(13).color(AMBER));
+    let room = editing && m.events.len() < MAX_EVENTS;
+    let add = row![
+        text("Add").size(13).color(MUTED),
+        pick_list(&KEY_CHOICES[..], Some(KeyChoice(app.add_key)), |c: KeyChoice| Message::AddKey(c.0)).text_size(13.5).padding([5, 10]).width(170),
+        button(text("Key down").size(13.5)).style(plain).padding([6, 12]).on_press_maybe(room.then_some(Message::AddEvent(true))),
+        button(text("Key up").size(13.5)).style(plain).padding([6, 12]).on_press_maybe(room.then_some(Message::AddEvent(false))),
+        space().width(Fill),
+        text(foot).size(13).color(MUTED),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
     let choice = |label, on, msg| button(text(label).size(13.5).font(MEDIUM)).padding([6, 14]).style(segment(on)).on_press_maybe(editing.then_some(msg));
     let mut pauses = row![
-        text("Pauses").size(13).color(MUTED),
+        text("Key delay").size(13).color(MUTED),
         container(row![
-            choice("As you typed", m.even.is_none(), Message::MacroEven(None)),
-            choice("The same for every key", m.even.is_some(), Message::MacroEven(Some(m.even.unwrap_or(10)))),
+            choice("Manual", m.even.is_none(), Message::MacroEven(None)),
+            choice("Auto-Sync", m.even.is_some(), Message::MacroEven(Some(m.even.unwrap_or(10)))),
         ])
         .padding(3)
         .style(card),
@@ -118,16 +171,16 @@ pub fn center(app: &App) -> Element<'_, Message> {
     if let Some(ms) = m.even {
         pauses = pauses.push(number(app, EVEN_FIELD, ms, Message::MacroEvenMs)).push(text("ms").size(13).color(MUTED));
     }
-    container(
-        column![
-            row![name, space().width(Fill), record].align_y(Alignment::Center),
-            pauses,
-            container(events).padding([6, 0]).style(card).width(Fill).height(Fill),
-            text(foot).size(13).color(MUTED),
-        ]
-        .spacing(14)
-        .max_width(720),
-    )
+    let mut page = column![
+        row![name, space().width(Fill), record].align_y(Alignment::Center),
+        pauses,
+        container(events).padding([6, 0]).style(card).width(Fill).height(Fill),
+    ];
+    // Above the Add row, so the Add buttons don't move under the pointer when it appears.
+    if let Some(w) = warning {
+        page = page.push(w);
+    }
+    container(page.push(add).spacing(14).max_width(720))
     .padding(24)
     .center_x(Fill)
     .into()
@@ -203,12 +256,21 @@ pub fn record(events: &mut Vec<MacroEvent>, last: &mut Option<Instant>, code: Co
     RecordResult::Added { shortened }
 }
 
-/// Drops presses that are never released, so playing the macro can't leave a key stuck down.
+/// Where keys are pressed and never released afterwards: playing that leaves the key stuck down on the computer.
+pub fn unreleased(events: &[MacroEvent]) -> Vec<usize> {
+    (0..events.len()).filter(|&i| events[i].down && !events[i + 1..].iter().any(|e| e.usage == events[i].usage && !e.down)).collect()
+}
+
+/// Drops presses that are never released (used when a recording stops).
 pub fn finish(events: &mut Vec<MacroEvent>) {
-    let keep: Vec<bool> =
-        (0..events.len()).map(|i| !events[i].down || events[i + 1..].iter().any(|e| e.usage == events[i].usage && !e.down)).collect();
-    let mut keep = keep.into_iter();
-    events.retain(|_| keep.next().unwrap_or(true));
+    for i in unreleased(events).into_iter().rev() {
+        events.remove(i);
+    }
+}
+
+pub fn move_event(events: &mut Vec<MacroEvent>, from: usize, to: usize) {
+    let e = events.remove(from);
+    events.insert(to, e);
 }
 
 /// Macro `gone` is deleted: its keys go back to their default, keys on later macros follow them down one place.
@@ -296,6 +358,24 @@ mod tests {
         let mut events = vec![ev(4, true), ev(5, true), ev(4, false)];
         finish(&mut events);
         assert_eq!(events, [ev(4, true), ev(4, false)]);
+    }
+
+    #[test]
+    fn move_event_reorders() {
+        let ev = |usage| MacroEvent { usage, down: true, delay_ms: 10 };
+        let mut events = vec![ev(4), ev(5), ev(6)];
+        move_event(&mut events, 0, 2);
+        assert_eq!(events, [ev(5), ev(6), ev(4)]);
+        move_event(&mut events, 2, 0);
+        assert_eq!(events, [ev(4), ev(5), ev(6)]);
+    }
+
+    #[test]
+    fn unreleased_lists_presses_without_a_later_release() {
+        let ev = |usage, down| MacroEvent { usage, down, delay_ms: 10 };
+        // A released, B never released, C released before it was pressed.
+        let events = [ev(4, true), ev(5, true), ev(4, false), ev(6, false), ev(6, true)];
+        assert_eq!(unreleased(&events), [1, 4]);
     }
 
     #[test]

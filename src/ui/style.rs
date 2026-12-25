@@ -47,9 +47,9 @@ pub const MEDIUM: Font = barlow(Weight::Medium);
 pub const SEMIBOLD: Font = barlow(Weight::Semibold);
 pub const CAP_FONT: Font = Font { family: Family::Name("Barlow Semi Condensed"), weight: Weight::Semibold, ..Font::DEFAULT };
 
-/// A thin scrollbar in its own lane beside the content, so it never covers it.
+/// A scrollbar in its own lane beside the content, so it never covers it; wide enough to grab easily.
 pub fn thin() -> scrollable::Direction {
-    scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4).spacing(6))
+    scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(9).scroller_width(9).spacing(6))
 }
 
 pub fn theme() -> Theme {

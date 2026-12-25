@@ -1,6 +1,7 @@
 //! The app window: mockup A (pages on the left, keyboard in the middle, settings on the right).
 
 mod board;
+mod color;
 mod keys;
 mod lighting;
 mod macros;
@@ -67,6 +68,12 @@ pub enum Message {
     MacroEvenMs(String),
     /// Save after the first-time macro warning was accepted.
     SaveNow,
+    DragStart(usize),
+    DragOver(usize),
+    DragEnd,
+    AddKey(u8),
+    AddEvent(bool),
+    LightHex(String),
 }
 
 /// A question that needs a yes before something hard to undo.
@@ -110,7 +117,12 @@ struct App {
     draft: Option<(usize, String)>,
     /// The macros a save in flight is writing.
     writing_macros: Option<Vec<crate::proto::macros::Macro>>,
+    /// The event being dragged to a new place.
+    drag: Option<usize>,
+    /// The key the "Add key down / up" buttons add.
+    add_key: u8,
 }
+
 
 const RULE: &str = include_str!("../../assets/70-nd75.rules");
 
@@ -182,6 +194,8 @@ impl App {
             macro_note: None,
             draft: None,
             writing_macros: None,
+            drag: None,
+            add_key: 0x04,
         };
         let probe = app.ask(Job::Probe);
         (app, probe)
@@ -200,6 +214,12 @@ impl App {
         let mut subs = vec![iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick)];
         if self.page == Page::Lighting {
             subs.push(iced::time::every(Duration::from_millis(33)).map(Message::Frame));
+        }
+        if self.drag.is_some() {
+            subs.push(iced::event::listen_with(|e, _, _| match e {
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Message::DragEnd),
+                _ => None,
+            }));
         }
         if self.recording {
             subs.push(iced::event::listen_with(|e, _, _| match e {
@@ -474,9 +494,7 @@ impl App {
                 if let Some(i) = self.macro_at()
                     && k < self.state.macros[i].events.len()
                 {
-                    let events = &mut self.state.macros[i].events;
-                    events.remove(k);
-                    macros::finish(events);
+                    self.state.macros[i].events.remove(k);
                     self.draft = None;
                     self.remember();
                 }
@@ -490,6 +508,45 @@ impl App {
                     self.sync_modes();
                     self.remember();
                 }
+            }
+            Message::DragStart(k) => {
+                if !self.recording {
+                    (self.drag, self.draft) = (Some(k), None);
+                }
+            }
+            Message::DragOver(k) => {
+                if let (Some(from), Some(i)) = (self.drag, self.macro_at())
+                    && from != k
+                    && k < self.state.macros[i].events.len()
+                {
+                    macros::move_event(&mut self.state.macros[i].events, from, k);
+                    self.drag = Some(k);
+                }
+            }
+            Message::DragEnd => {
+                if self.drag.take().is_some() {
+                    self.remember();
+                }
+            }
+            Message::AddKey(usage) => self.add_key = usage,
+            Message::AddEvent(down) => {
+                if let Some(i) = self.macro_at()
+                    && !self.recording
+                    && self.state.macros[i].events.len() < crate::proto::macros::MAX_EVENTS
+                {
+                    self.state.macros[i].events.push(crate::proto::macros::MacroEvent { usage: self.add_key, down, delay_ms: 10 });
+                    self.draft = None;
+                    self.remember();
+                }
+            }
+            Message::LightHex(s) => {
+                let mut task = Task::none();
+                if let Some(rgb) = color::parse_hex(&s) {
+                    let l = self.state.lighting[self.state.effect as usize];
+                    task = self.update(Message::SetLighting(crate::proto::lighting::Lighting { rgb, ..l }));
+                }
+                self.draft = Some((lighting::HEX_FIELD, s));
+                return task;
             }
             Message::MacroEven(even) => {
                 if let Some(i) = self.macro_at() {
@@ -548,6 +605,9 @@ impl App {
                 );
             }
             Message::SetLighting(l) => {
+                if matches!(self.draft, Some((f, _)) if f == lighting::HEX_FIELD) {
+                    self.draft = None;
+                }
                 self.state.effect = l.effect;
                 self.state.lighting[l.effect as usize] = l;
                 self.remember();
@@ -702,12 +762,7 @@ impl App {
         responsive(move |space| {
             let size = board::size_for(board::unit_for(Size::new(space.width, (space.height - 60.0).max(60.0))));
             center(
-                column![
-                    canvas(Glow { light, t }).width(size.width).height(size.height),
-                    text(lighting::caption(&light)).size(13.5).color(MUTED),
-                ]
-                .spacing(18)
-                .align_x(Alignment::Center),
+                canvas(Glow { light, t }).width(size.width).height(size.height),
             )
             .into()
         })

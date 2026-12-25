@@ -1,10 +1,10 @@
 //! The Lighting page: effect, brightness, speed, colour and direction, sent to the keyboard as you change them.
 
-use iced::widget::{button, column, container, row, scrollable, slider, space, text, toggler};
+use iced::widget::{button, canvas, column, container, row, scrollable, slider, space, text, text_input, toggler};
 use iced::{Alignment, Color, Element, Fill};
 
 use super::style::*;
-use super::{App, Message};
+use super::{App, Message, color};
 use crate::proto::lighting::{EFFECTS, Lighting, OFF};
 
 /// Live sending with "latest change wins": one write in flight, and only the newest change waiting behind it.
@@ -39,14 +39,8 @@ const SWATCHES: [[u8; 3]; 16] = [
     [0, 150, 255], [0, 60, 255], [0, 0, 255], [130, 0, 255], [255, 0, 255], [255, 0, 120], [255, 255, 255], [255, 190, 110],
 ];
 
-/// The hint under the preview: "Wave, moving right".
-pub fn caption(l: &Lighting) -> String {
-    let e = &EFFECTS[l.effect as usize];
-    match e.directions.iter().find(|d| d.0 == l.direction) {
-        Some((_, way)) => format!("{}, moving {}", e.name, way.to_lowercase()),
-        None => e.name.to_string(),
-    }
-}
+/// The draft field id of the hex code.
+pub const HEX_FIELD: usize = usize::MAX - 2;
 
 fn label<'a>(name: &'a str) -> Element<'a, Message> {
     text(name).size(13).color(MUTED).into()
@@ -114,7 +108,26 @@ pub fn panel(app: &App) -> Element<'_, Message> {
                 .align_y(Alignment::Center)
                 .into()
             };
-            body = body.push(column![label("Colour"), swatches, column((0..3).map(|i| channel(i, ["R", "G", "B"][i]))).spacing(4)].spacing(8));
+            let hex = match &app.draft {
+                Some((f, s)) if *f == HEX_FIELD => s.clone(),
+                _ => color::hex(l.rgb),
+            };
+            let now = container(space().width(30).height(30)).style(move |_| container::Style {
+                background: Some(Color::from_rgb8(l.rgb[0], l.rgb[1], l.rgb[2]).into()),
+                border: iced::Border { color: LINE, width: 1.0, radius: 7.0.into() },
+                ..Default::default()
+            });
+            let code = row![now, text_input("#RRGGBB", &hex).on_input(Message::LightHex).size(14).padding([6, 9]).width(112)].spacing(10).align_y(Alignment::Center);
+            body = body.push(
+                column![
+                    label("Colour"),
+                    canvas(color::ColorBoard { light: l }).width(Fill).height(170),
+                    code,
+                    swatches,
+                    column((0..3).map(|i| channel(i, ["R", "G", "B"][i]))).spacing(4),
+                ]
+                .spacing(10),
+            );
         }
     }
     if l.effect == OFF {
