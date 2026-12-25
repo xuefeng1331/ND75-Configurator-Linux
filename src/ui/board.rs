@@ -200,7 +200,7 @@ fn light_at(l: &Lighting, i: usize, k: &PhysKey, t: f32) -> (Color, f32) {
         _ => {
             let tick = (t * speed * 2.0) as u32;
             let n = (i as u32).wrapping_mul(2_654_435_761) ^ tick.wrapping_mul(40_503);
-            (tint((n % 97) as f32 / 97.0), if n % 5 == 0 { 1.0 } else { 0.2 })
+            (tint((n % 97) as f32 / 97.0), if n.is_multiple_of(5) { 1.0 } else { 0.2 })
         }
     };
     (color, strength * level)

@@ -10,7 +10,7 @@ mod style;
 
 use std::time::{Duration, Instant};
 
-use iced::widget::{button, canvas, center, column, container, opaque, responsive, row, space, stack, text};
+use iced::widget::{button, canvas, center, column, container, opaque, pick_list, responsive, row, space, stack, text, text_input};
 use iced::{Alignment, Element, Fill, Size, Subscription, Task, clipboard, window};
 
 use crate::device::DeviceError;
@@ -29,6 +29,8 @@ pub enum Page {
     Screen,
 }
 
+// Holds whole key layers (~0.9 KB), moved once per user action: boxing them buys nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Message {
     Tick,
@@ -84,6 +86,18 @@ pub enum Message {
     AddKey(u8),
     AddEvent(bool),
     LightHex(String),
+    LoadSetup(String),
+    /// Show the name field for "Save as…".
+    NameSetup,
+    SetupName(String),
+    SaveSetup,
+    AskDeleteSetup,
+    DeleteSetup,
+    Import,
+    /// None when the file dialog was closed without a choice.
+    Imported(Option<Result<store::Setup, String>>),
+    Export,
+    Exported(Option<Result<(), String>>),
 }
 
 /// A question that needs a yes before something hard to undo.
@@ -139,10 +153,17 @@ struct App {
     screen_error: Option<String>,
     /// Chunks in the picture being sent.
     sending: Option<usize>,
+    /// The saved setup last loaded or saved, into state.setups.
+    setup_sel: Option<usize>,
+    /// The name being typed for "Save as…".
+    naming: Option<String>,
 }
 
 
 const RULE: &str = include_str!("../../assets/70-nd75.rules");
+
+/// The "Save as…" name field, so it can take the keyboard focus when it opens.
+const SETUP_NAME: &str = "setup-name";
 
 fn udev_command() -> String {
     format!(
@@ -174,6 +195,11 @@ fn index(id: LayerId) -> usize {
         LayerId::Main => 0,
         LayerId::Fn => 1,
     }
+}
+
+/// A setup's two layers, in the form `edit` holds them.
+fn setup_layers(s: &store::Setup) -> [Option<Layer>; 2] {
+    [Some(s.layer(LayerId::Main)), Some(s.layer(LayerId::Fn))]
 }
 
 /// How many key slots differ from what the keyboard holds, over the layers that were read.
@@ -219,6 +245,8 @@ impl App {
             screen_loading: None,
             screen_error: None,
             sending: None,
+            setup_sel: None,
+            naming: None,
         };
         let probe = app.ask(Job::Probe);
         (app, probe)
@@ -282,6 +310,28 @@ impl App {
             Reply::Done(r) => Message::LightDone(r),
             _ => Message::LightDone(Ok(())),
         })
+    }
+
+    /// Both layers have been read, so there is something to save, load over or export.
+    fn keys_ready(&self) -> bool {
+        self.edit.iter().all(Option::is_some)
+    }
+
+    /// Puts a setup's keys and macros in as changes not saved yet; `how` is "Loaded" or "Imported".
+    fn load_setup(&mut self, s: &store::Setup, how: &str) {
+        self.edit = setup_layers(s);
+        self.state.macros = s.macros.clone();
+        (self.macro_sel, self.recording, self.draft, self.drag) = (0, false, None, None);
+        self.selected.clear();
+        self.remember();
+        let next = if self.changes() == 0 { "It matches the keyboard." } else { "Press Save to keyboard to use it." };
+        self.notice = Some(format!("{how} \u{201c}{}\u{201d}. {next}", s.name));
+    }
+
+    /// The keys and macros as they stand now, unsaved changes included.
+    fn current_setup(&self, name: String) -> Option<store::Setup> {
+        let [Some(main), Some(fn_)] = &self.edit else { return None };
+        Some(store::Setup::new(name, main, fn_, self.state.macros.clone()))
     }
 
     fn remember(&mut self) {
@@ -675,7 +725,91 @@ impl App {
                     then: Message::Confirm,
                 })
             }
-            Message::Cancel => self.dialog = None,
+            Message::Cancel => (self.dialog, self.naming) = (None, None),
+            Message::LoadSetup(name) => {
+                if let (true, Some(i)) = (self.keys_ready(), self.state.setups.iter().position(|s| s.name == name)) {
+                    let s = self.state.setups[i].clone();
+                    self.load_setup(&s, "Loaded");
+                    self.setup_sel = Some(i);
+                }
+            }
+            Message::NameSetup => {
+                self.naming = Some(self.setup_sel.map(|i| self.state.setups[i].name.clone()).unwrap_or_default());
+                use iced::widget::operation::{focus, move_cursor_to_end};
+                return focus(SETUP_NAME).chain(move_cursor_to_end(SETUP_NAME));
+            }
+            Message::SetupName(s) => self.naming = Some(s),
+            Message::SaveSetup => {
+                let name = self.naming.as_deref().unwrap_or_default().trim().to_string();
+                if let (false, Some(s)) = (name.is_empty(), self.current_setup(name.clone())) {
+                    let i = match self.state.setups.iter().position(|x| x.name == name) {
+                        Some(i) => {
+                            self.state.setups[i] = s;
+                            i
+                        }
+                        None => {
+                            self.state.setups.push(s);
+                            self.state.setups.len() - 1
+                        }
+                    };
+                    (self.setup_sel, self.naming) = (Some(i), None);
+                    self.remember();
+                    self.notice = Some(format!("Saved \u{201c}{name}\u{201d} in this app"));
+                }
+            }
+            Message::AskDeleteSetup => {
+                if let Some(i) = self.setup_sel {
+                    self.dialog = Some(Dialog {
+                        title: format!("Delete \u{201c}{}\u{201d}?", self.state.setups[i].name),
+                        body: "The setup is removed from this app. The keyboard and your current changes stay as they are.".into(),
+                        yes: "Delete setup",
+                        then: Message::DeleteSetup,
+                    });
+                }
+            }
+            Message::DeleteSetup => {
+                self.dialog = None;
+                if let Some(i) = self.setup_sel.take() {
+                    let s = self.state.setups.remove(i);
+                    self.remember();
+                    self.notice = Some(format!("Deleted \u{201c}{}\u{201d}", s.name));
+                }
+            }
+            Message::Import => {
+                return Task::perform(
+                    async {
+                        let file = rfd::AsyncFileDialog::new().add_filter("ND75 setup", &["json"]).pick_file().await?;
+                        Some(store::import_setup(file.path()))
+                    },
+                    Message::Imported,
+                );
+            }
+            Message::Imported(Some(Ok(s))) => {
+                if self.keys_ready() {
+                    self.load_setup(&s, "Imported");
+                    self.setup_sel = None;
+                }
+            }
+            Message::Imported(Some(Err(e))) => self.notice = Some(e),
+            Message::Imported(None) | Message::Exported(None) => {}
+            Message::Export => {
+                let name = self.setup_sel.map_or("ND75 setup".into(), |i| self.state.setups[i].name.clone());
+                if let Some(s) = self.current_setup(name) {
+                    return Task::perform(
+                        async move {
+                            let file = rfd::AsyncFileDialog::new().add_filter("ND75 setup", &["json"]).set_file_name(format!("{}.json", s.name)).save_file().await?;
+                            Some(store::export_setup(file.path(), &s).map_err(|e| e.to_string()))
+                        },
+                        Message::Exported,
+                    );
+                }
+            }
+            Message::Exported(Some(r)) => {
+                self.notice = Some(match r {
+                    Ok(()) => "Setup exported".into(),
+                    Err(e) => format!("Couldn't export: {e}"),
+                })
+            }
             Message::Confirm => {
                 self.dialog = None;
                 self.saving = true;
@@ -736,8 +870,10 @@ impl App {
             row![
                 text("ND75").font(SEMIBOLD).size(15),
                 space().width(Fill),
-                button(text("Import").size(13.5)).style(plain).padding([5, 12]),
-                button(text("Export").size(13.5)).style(plain).padding([5, 12]),
+                self.setups(),
+                space().width(6),
+                button(text("Import").size(13.5)).style(plain).padding([5, 12]).on_press_maybe(self.keys_ready().then_some(Message::Import)),
+                button(text("Export").size(13.5)).style(plain).padding([5, 12]).on_press_maybe(self.keys_ready().then_some(Message::Export)),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -777,6 +913,30 @@ impl App {
                 stack![base, opaque(scrim)].into()
             }
         }
+    }
+
+    /// The saved-setups list with Save as… and Delete, or the name field while saving.
+    fn setups(&self) -> Element<'_, Message> {
+        let small = |label: &'static str, on: Option<Message>| button(text(label).size(13.5)).style(plain).padding([5, 12]).on_press_maybe(on);
+        match &self.naming {
+            Some(name) => row![
+                text_input("Name this setup", name).id(SETUP_NAME).on_input(Message::SetupName).on_submit(Message::SaveSetup).size(13.5).padding([5, 10]).width(200).style(field),
+                small("Save", (!name.trim().is_empty()).then_some(Message::SaveSetup)),
+                small("Cancel", Some(Message::Cancel)),
+            ],
+            None => {
+                let names: Vec<String> = self.state.setups.iter().map(|s| s.name.clone()).collect();
+                let chosen = self.setup_sel.map(|i| self.state.setups[i].name.clone());
+                row![
+                    pick_list(names, chosen, Message::LoadSetup).placeholder("Saved setups").text_size(13.5).padding([5, 10]).width(200),
+                    small("Save as…", self.keys_ready().then_some(Message::NameSetup)),
+                    small("Delete", self.setup_sel.map(|_| Message::AskDeleteSetup)),
+                ]
+            }
+        }
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
     }
 
     fn rail(&self) -> Element<'_, Message> {
@@ -936,6 +1096,16 @@ fn vrule<'a>() -> Element<'a, Message> {
 mod tests {
     use super::*;
     use crate::proto::Action;
+
+    #[test]
+    fn setup_load_marks_pending() {
+        let mut main = Layer::defaults();
+        main.0[1] = Action::Media(0xE2);
+        main.0[20] = Action::Key { mods: 1, usage: 6 };
+        let setup = store::Setup::new("Games".into(), &main, &Layer::defaults(), vec![]);
+        let keyboard = [Some(Layer::defaults()), Some(Layer::defaults())];
+        assert_eq!(pending(&keyboard, &setup_layers(&setup)), 2);
+    }
 
     #[test]
     fn pending_count_counts_changed_slots() {

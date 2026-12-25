@@ -181,7 +181,7 @@ pub fn panel(app: &App) -> Element<'_, Message> {
         ]
         .spacing(2)
         .into(),
-        None => text(app.screen_loading.as_deref().unwrap_or("Choose a PNG, JPEG or GIF up to 5 MB.")).size(13.5).color(MUTED).into(),
+        None => text(app.screen_loading.unwrap_or("Choose a PNG, JPEG or GIF up to 5 MB.")).size(13.5).color(MUTED).into(),
     };
     let pick = row![
         button(text("Choose picture…").size(13.5)).style(plain).padding([6, 12]).on_press_maybe(idle.then_some(Message::ChoosePicture)),

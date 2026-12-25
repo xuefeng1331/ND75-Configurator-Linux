@@ -68,7 +68,7 @@ impl Lighting {
         Lighting { effect, rgb: [255, 0, 0], multicolor: effect != 1, brightness: 5, speed: 3, direction: if effect == 9 { 3 } else { 0 } }
     }
 
-    pub fn to_packet(&self) -> Packet {
+    pub fn to_packet(self) -> Packet {
         let mut p = [0u8; 64];
         p[0] = if self.effect == OFF { 0 } else { self.effect + 1 };
         p[1..4].copy_from_slice(&self.rgb);

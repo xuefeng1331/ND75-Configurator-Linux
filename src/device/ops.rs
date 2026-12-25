@@ -252,7 +252,7 @@ mod tests {
     fn macro_sequence_starts_with_19() {
         let mut fake = FakeKeyboard::new();
         let m = Macro { name: "a".into(), events: vec![MacroEvent { usage: 4, down: true, delay_ms: 20 }], mode: 0, count: 0, even: None };
-        write_macros(&mut fake, &[m.clone()]).unwrap();
+        write_macros(&mut fake, std::slice::from_ref(&m)).unwrap();
         let packets = crate::proto::macros::macro_packets(&[m]);
         assert_eq!(fake.sent[0], command(0x19, 0));
         assert_eq!(fake.sent[1], command(0x15, packets.len() as u8));

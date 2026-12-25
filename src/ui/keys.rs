@@ -87,14 +87,7 @@ pub fn panel(app: &App) -> Element<'_, Message> {
         .on_input(Message::Search)
         .padding([9, 12])
         .size(14)
-        .style(|_, status| text_input::Style {
-            background: DESK.into(),
-            border: iced::Border { color: if matches!(status, text_input::Status::Focused { .. }) { SIGNAL } else { LINE }, width: 1.0, radius: 8.0.into() },
-            icon: MUTED,
-            placeholder: MUTED,
-            value: TEXT,
-            selection: iced::Color { a: 0.35, ..SIGNAL },
-        });
+        .style(field);
 
     let chips = row(CATEGORIES.iter().map(|&c| {
         let on = app.search.trim().is_empty() && app.category == c;

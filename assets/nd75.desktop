@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ND75
+Comment=Change the keys, lighting, macros and screen of the Chilkey ND75 keyboard
+Exec=nd75
+Icon=input-keyboard
+Terminal=false
+StartupWMClass=nd75
+Categories=Settings;HardwareSettings;
+Keywords=keyboard;keymap;macro;rgb;

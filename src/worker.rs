@@ -11,6 +11,8 @@ use crate::proto::macros::Macro;
 use crate::proto::screen::CHUNK;
 use crate::proto::{Layer, LayerId, local_now};
 
+// Holds whole key layers (~0.9 KB), moved once per user action: boxing them buys nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Job {
     Probe,
     ReadAll,
@@ -22,6 +24,7 @@ pub enum Job {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Reply {
     Status(Conn),
     Layers { main: Result<Layer, DeviceError>, fn_: Result<Layer, DeviceError> },

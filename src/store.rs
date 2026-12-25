@@ -37,7 +37,7 @@ impl Default for State {
 }
 
 /// Both key layers plus the macros their keys point at, as raw 4-byte slots.
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Setup {
     pub name: String,
     pub main: Vec<[u8; 4]>,
@@ -104,12 +104,29 @@ pub fn import_setup(path: &Path) -> Result<Setup, String> {
     if s.main.len() != 144 || s.fn_.len() != 144 {
         return Err("This setup file is damaged: a layer doesn't have 144 slots.".into());
     }
+    // The keyboard's macro area has room for 100 addresses, and each macro for MAX_EVENTS events.
+    if s.macros.len() > 100 || s.macros.iter().any(|m| m.events.len() > crate::proto::macros::MAX_EVENTS) {
+        return Err("This setup file has more macros or key events than the keyboard can hold.".into());
+    }
     Ok(s)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_refuses_more_events_than_the_keyboard_holds() {
+        use crate::proto::macros::{MAX_EVENTS, Macro, MacroEvent};
+        let dir = std::env::temp_dir().join(format!("nd75-import-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.json");
+        let ev = MacroEvent { usage: 4, down: true, delay_ms: 10 };
+        let big = Macro { name: "big".into(), events: vec![ev; MAX_EVENTS + 1], mode: 0, count: 0, even: None };
+        export_setup(&path, &Setup::new("Big".into(), &Layer::defaults(), &Layer::defaults(), vec![big])).unwrap();
+        assert!(import_setup(&path).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
     use crate::proto::lighting::Lighting;
     use crate::proto::Action;
 

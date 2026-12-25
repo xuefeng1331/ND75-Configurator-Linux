@@ -6,7 +6,9 @@ pub const CHUNK: usize = 4096;
 
 /// RGBA pixels to RGB565, low byte first.
 pub fn rgb565(rgba: &[u8]) -> Vec<u8> {
-    rgba.chunks_exact(4)
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|p| {
             let v = (p[0] as u16 >> 3) << 11 | (p[1] as u16 >> 2) << 5 | p[2] as u16 >> 3;
             v.to_le_bytes()
@@ -41,7 +43,7 @@ mod tests {
     #[test]
     fn screen_chunking() {
         let black = vec![0u8; W * H * 4].iter().enumerate().map(|(i, _)| if i % 4 == 3 { 255 } else { 0 }).collect::<Vec<u8>>();
-        let chunks = screen_chunks(&[black.clone()], &[0]);
+        let chunks = screen_chunks(std::slice::from_ref(&black), &[0]);
         assert_eq!(chunks.len(), (64800usize + 256).div_ceil(4096));
         assert_eq!(chunks.len(), 16);
         assert_eq!(chunks[0][0], 1);

@@ -173,3 +173,16 @@ pub fn effect_button(on: bool) -> impl Fn(button::Status) -> button::Style {
         ..Default::default()
     }
 }
+
+/// A text field: desk-coloured, outlined in the signal colour while typing.
+pub fn field(_: &Theme, status: iced::widget::text_input::Status) -> iced::widget::text_input::Style {
+    use iced::widget::text_input::{Status, Style};
+    Style {
+        background: DESK.into(),
+        border: iced::Border { color: if matches!(status, Status::Focused { .. }) { SIGNAL } else { LINE }, width: 1.0, radius: 8.0.into() },
+        icon: MUTED,
+        placeholder: MUTED,
+        value: TEXT,
+        selection: iced::Color { a: 0.35, ..SIGNAL },
+    }
+}
