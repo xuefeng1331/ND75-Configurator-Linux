@@ -16,8 +16,9 @@ use crate::proto::{Action, Layer};
 /// Run modes, listed by the value the keyboard takes.
 const MODES: [&str; 5] = ["Play once", "Play several times", "Stop when pressed again", "Release to stop", "Click to play"];
 
-/// The draft field id of the play count (delay fields use their event's index).
+/// Draft field ids of the play count and the even pause (delay fields use their event's index).
 pub const COUNT_FIELD: usize = usize::MAX;
+pub const EVEN_FIELD: usize = usize::MAX - 1;
 
 /// "A", "Left Shift": the name of a recorded key.
 fn key_name(usage: u8) -> String {
@@ -35,6 +36,11 @@ fn number<'a>(app: &App, field: usize, value: impl ToString, on: impl Fn(String)
         _ => value.to_string(),
     };
     text_input("", &shown).on_input(on).size(13.5).padding([3, 6]).width(52).into()
+}
+
+/// The same field, greyed out, so rows keep their height when a pause can't be edited.
+fn fixed<'a>(value: impl ToString) -> Element<'a, Message> {
+    text_input("", &value.to_string()).size(13.5).padding([3, 6]).width(52).into()
 }
 
 pub fn center(app: &App) -> Element<'_, Message> {
@@ -68,7 +74,11 @@ pub fn center(app: &App) -> Element<'_, Message> {
     .on_press(Message::Record);
 
     let rows = m.events.iter().enumerate().map(|(k, e)| {
-        let delay = if editing { number(app, k, e.delay_ms, move |s| Message::EventDelay(k, s)) } else { text(e.delay_ms).size(13.5).width(52).into() };
+        let delay = match m.even {
+            Some(ms) => fixed(ms),
+            None if editing => number(app, k, e.delay_ms, move |s| Message::EventDelay(k, s)),
+            None => fixed(e.delay_ms),
+        };
         row![
             text(if e.down { "Key down" } else { "Key up" }).size(13).color(if e.down { SIGNAL } else { MUTED }).width(72),
             text(key_name(e.usage)).size(14).font(MEDIUM).width(Fill),
@@ -93,9 +103,25 @@ pub fn center(app: &App) -> Element<'_, Message> {
         Some(note) => format!("{count}. {note}"),
         None => count,
     };
+    let choice = |label, on, msg| button(text(label).size(13.5).font(MEDIUM)).padding([6, 14]).style(segment(on)).on_press_maybe(editing.then_some(msg));
+    let mut pauses = row![
+        text("Pauses").size(13).color(MUTED),
+        container(row![
+            choice("As you typed", m.even.is_none(), Message::MacroEven(None)),
+            choice("The same for every key", m.even.is_some(), Message::MacroEven(Some(m.even.unwrap_or(10)))),
+        ])
+        .padding(3)
+        .style(card),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    if let Some(ms) = m.even {
+        pauses = pauses.push(number(app, EVEN_FIELD, ms, Message::MacroEvenMs)).push(text("ms").size(13).color(MUTED));
+    }
     container(
         column![
             row![name, space().width(Fill), record].align_y(Alignment::Center),
+            pauses,
             container(events).padding([6, 0]).style(card).width(Fill).height(Fill),
             text(foot).size(13).color(MUTED),
         ]
@@ -287,7 +313,7 @@ mod tests {
         l.0[5] = Action::Macro { index: 0, mode: 0, count: 0 };
         // A macro the app doesn't know (set some other way) is left alone.
         l.0[6] = Action::Macro { index: 3, mode: 0, count: 0 };
-        let macros = [Macro { name: "a".into(), events: vec![], mode: 1, count: 3 }];
+        let macros = [Macro { name: "a".into(), events: vec![], mode: 1, count: 3, even: None }];
         assert!(sync_modes(&mut l, &macros));
         assert_eq!(l.0[5], Action::Macro { index: 0, mode: 1, count: 3 });
         assert_eq!(l.0[6], Action::Macro { index: 3, mode: 0, count: 0 });

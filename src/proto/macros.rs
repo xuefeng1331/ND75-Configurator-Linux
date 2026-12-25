@@ -13,6 +13,9 @@ pub struct Macro {
     /// 0 play once, 1 play `count` times, 2 stop when pressed again, 3 release to stop, 4 click to play.
     pub mode: u8,
     pub count: u8,
+    /// One pause for every event in place of the recorded ones, which stay so the user can switch back.
+    #[serde(default)]
+    pub even: Option<u16>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -41,7 +44,8 @@ pub fn macro_packets(macros: &[Macro]) -> Vec<Packet> {
         pos += 8;
         for e in &m.events {
             // The website writes 10 for "no delay".
-            let delay = if e.delay_ms == 0 { 10 } else { e.delay_ms.min(255) as u8 };
+            let ms = m.even.unwrap_or(e.delay_ms);
+            let delay = if ms == 0 { 10 } else { ms.min(255) as u8 };
             buf[pos..pos + 8].copy_from_slice(&[0, 0, e.usage, if e.down { 0xB0 } else { 0x30 }, delay, 0, 0, 0x50]);
             pos += 8;
         }
@@ -63,12 +67,25 @@ mod tests {
     }
 
     fn mac(n: usize) -> Macro {
-        Macro { name: "m".into(), events: (0..n).map(|i| ev(4, i % 2 == 0, 20)).collect(), mode: 0, count: 0 }
+        Macro { name: "m".into(), events: (0..n).map(|i| ev(4, i % 2 == 0, 20)).collect(), mode: 0, count: 0, even: None }
+    }
+
+    #[test]
+    fn even_pause_replaces_every_delay() {
+        let m = Macro { name: "a".into(), events: vec![ev(0x04, true, 66), ev(0x04, false, 140)], mode: 0, count: 0, even: Some(1) };
+        let p = macro_packets(&[m]);
+        assert_eq!((p[6][28], p[6][36]), (1, 1));
+    }
+
+    #[test]
+    fn macros_saved_before_even_pauses_still_load() {
+        let m: Macro = serde_json::from_str(r#"{"name":"a","events":[{"usage":4,"down":true,"delay_ms":30}],"mode":0,"count":0}"#).unwrap();
+        assert_eq!(m.even, None);
     }
 
     #[test]
     fn macro_layout() {
-        let m = Macro { name: "a".into(), events: vec![ev(0x04, true, 30), ev(0x04, false, 0)], mode: 0, count: 0 };
+        let m = Macro { name: "a".into(), events: vec![ev(0x04, true, 30), ev(0x04, false, 0)], mode: 0, count: 0, even: None };
         let p = macro_packets(&[m]);
         assert_eq!(p.len(), 8);
         assert_eq!(p[0][..4], [0x90, 0x01, 0, 0]);
@@ -90,7 +107,7 @@ mod tests {
 
     #[test]
     fn macro_delay_is_clamped() {
-        let m = Macro { name: "a".into(), events: vec![ev(4, true, 600), ev(4, false, 0)], mode: 0, count: 0 };
+        let m = Macro { name: "a".into(), events: vec![ev(4, true, 600), ev(4, false, 0)], mode: 0, count: 0, even: None };
         let p = macro_packets(&[m]);
         assert_eq!(p[6][24 + 4], 255);
         assert_eq!(p[6][32 + 4], 10);

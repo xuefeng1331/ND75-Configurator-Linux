@@ -62,6 +62,9 @@ pub enum Message {
     EventDelete(usize),
     MacroMode(u8),
     MacroCount(String),
+    /// None: play the pauses as recorded; Some(ms): the same pause after every event.
+    MacroEven(Option<u16>),
+    MacroEvenMs(String),
     /// Save after the first-time macro warning was accepted.
     SaveNow,
 }
@@ -385,7 +388,7 @@ impl App {
             }
             Message::MacroAdd => {
                 let n = self.state.macros.len();
-                self.state.macros.push(crate::proto::macros::Macro { name: format!("Macro {}", n + 1), events: vec![], mode: 0, count: 0 });
+                self.state.macros.push(crate::proto::macros::Macro { name: format!("Macro {}", n + 1), events: vec![], mode: 0, count: 0, even: None });
                 self.macro_sel = n;
                 (self.draft, self.macro_note) = (None, None);
                 self.remember();
@@ -486,6 +489,24 @@ impl App {
                     self.draft = None;
                     self.sync_modes();
                     self.remember();
+                }
+            }
+            Message::MacroEven(even) => {
+                if let Some(i) = self.macro_at() {
+                    self.state.macros[i].even = even;
+                    self.draft = None;
+                    self.remember();
+                }
+            }
+            Message::MacroEvenMs(s) => {
+                if let Some(i) = self.macro_at() {
+                    if let Ok(ms) = s.parse::<u16>()
+                        && (1..=255).contains(&ms)
+                    {
+                        self.state.macros[i].even = Some(ms);
+                        self.remember();
+                    }
+                    self.draft = Some((macros::EVEN_FIELD, s));
                 }
             }
             Message::MacroCount(s) => {

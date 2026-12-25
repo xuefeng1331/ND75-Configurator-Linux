@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn macro_sequence_starts_with_19() {
         let mut fake = FakeKeyboard::new();
-        let m = Macro { name: "a".into(), events: vec![MacroEvent { usage: 4, down: true, delay_ms: 20 }], mode: 0, count: 0 };
+        let m = Macro { name: "a".into(), events: vec![MacroEvent { usage: 4, down: true, delay_ms: 20 }], mode: 0, count: 0, even: None };
         write_macros(&mut fake, &[m.clone()]).unwrap();
         let packets = crate::proto::macros::macro_packets(&[m]);
         assert_eq!(fake.sent[0], command(0x19, 0));
@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn write_macros_refuses_more_than_the_count_byte_holds() {
         let mut fake = FakeKeyboard::new();
-        let full = Macro { name: "m".into(), events: vec![MacroEvent { usage: 4, down: true, delay_ms: 20 }; 60], mode: 0, count: 0 };
+        let full = Macro { name: "m".into(), events: vec![MacroEvent { usage: 4, down: true, delay_ms: 20 }; 60], mode: 0, count: 0, even: None };
         let err = write_macros(&mut fake, &vec![full; 40]).unwrap_err();
         assert!(err.to_string().contains("too much"), "{err}");
         assert!(fake.sent.is_empty(), "nothing goes to the keyboard");
