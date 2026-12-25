@@ -100,6 +100,14 @@ pub enum Message {
     Exported(Option<Result<(), String>>),
     /// Try reading a layer that couldn't be read.
     ReadAgain,
+    /// Undo all after the question about unsaved macros.
+    UndoAllNow,
+    /// Load a setup after the question about unsaved changes: the setup, "Loaded" or "Imported", and
+    /// its place in the saved list.
+    ApplySetup(Box<store::Setup>, &'static str, Option<usize>),
+    /// The window's close button.
+    CloseRequested,
+    Quit,
 }
 
 /// A question that needs a yes before something hard to undo.
@@ -187,6 +195,7 @@ pub fn run() -> iced::Result {
             ..Default::default()
         })
         .default_font(BODY)
+        .exit_on_close_request(false)
         .subscription(App::subscription);
     for f in FONTS {
         app = app.font(f);
@@ -280,7 +289,7 @@ impl App {
 
     fn subscription(&self) -> Subscription<Message> {
         use iced::keyboard::{Event as Key, key::Physical};
-        let mut subs = vec![iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick)];
+        let mut subs = vec![iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick), window::close_requests().map(|_| Message::CloseRequested)];
         if matches!(self.page, Page::Lighting | Page::Screen) {
             subs.push(iced::time::every(Duration::from_millis(33)).map(Message::Frame));
         }
@@ -368,6 +377,23 @@ impl App {
         self.remember();
     }
 
+    /// Loads a setup, asking first if that would drop unsaved changes.
+    fn confirm_load(&mut self, s: store::Setup, how: &'static str, sel: Option<usize>) -> Task<Message> {
+        let macros = self.state.macros != self.state.macros_on_keyboard && self.state.macros != s.macros;
+        let title = format!("Replace your changes with \u{201c}{}\u{201d}?", s.name);
+        let then = Message::ApplySetup(Box::new(s), how, sel);
+        if !macros && pending(&self.keyboard, &self.edit) == 0 {
+            return self.update(then);
+        }
+        let body = if macros {
+            "Key changes and macros you haven't saved to the keyboard are lost."
+        } else {
+            "Key changes you haven't saved to the keyboard are lost."
+        };
+        self.dialog = Some(Dialog { title, body: body.into(), yes: "Replace changes", then });
+        Task::none()
+    }
+
     /// The keys and macros as they stand now, unsaved changes included.
     fn current_setup(&self, name: String) -> Option<store::Setup> {
         let [Some(main), Some(fn_)] = &self.edit else { return None };
@@ -424,6 +450,29 @@ impl App {
                 return self.ask(Job::ReadAll);
             }
             Message::ReadAgain => {}
+            Message::CloseRequested => {
+                // Macro edits are written to the settings file as they're made; only key changes live in memory.
+                let keys = pending(&self.keyboard, &self.edit);
+                self.dialog = Some(if self.saving || self.sending.is_some() {
+                    Dialog {
+                        title: "The keyboard is still saving".into(),
+                        body: "Quitting now can leave it half-written. Wait a few seconds, or quit anyway.".into(),
+                        yes: "Quit anyway",
+                        then: Message::Quit,
+                    }
+                } else if keys > 0 {
+                    let what = if keys == 1 { "1 key change isn't".into() } else { format!("{keys} key changes aren't") };
+                    Dialog {
+                        title: "Quit without saving?".into(),
+                        body: format!("{what} saved to the keyboard and will be lost. Macro edits are kept for next time."),
+                        yes: "Quit without saving",
+                        then: Message::Quit,
+                    }
+                } else {
+                    return iced::exit();
+                });
+            }
+            Message::Quit => return iced::exit(),
             Message::Page(p) => {
                 if self.recording {
                     self.stop_recording();
@@ -443,6 +492,18 @@ impl App {
                 }
             }
             Message::UndoAll => {
+                if self.state.macros == self.state.macros_on_keyboard {
+                    return self.update(Message::UndoAllNow);
+                }
+                self.dialog = Some(Dialog {
+                    title: "Undo all changes?".into(),
+                    body: "Your macros go back to the ones last saved to the keyboard. Anything you recorded or edited since then is lost.".into(),
+                    yes: "Undo all",
+                    then: Message::UndoAllNow,
+                });
+            }
+            Message::UndoAllNow => {
+                self.dialog = None;
                 if self.recording {
                     self.stop_recording();
                 }
@@ -786,9 +847,7 @@ impl App {
             Message::Cancel => (self.dialog, self.naming) = (None, None),
             Message::LoadSetup(name) => {
                 if let (true, Some(i)) = (self.keys_ready(), self.state.setups.iter().position(|s| s.name == name)) {
-                    let s = self.state.setups[i].clone();
-                    self.load_setup(&s, "Loaded");
-                    self.setup_sel = Some(i);
+                    return self.confirm_load(self.state.setups[i].clone(), "Loaded", Some(i));
                 }
             }
             Message::NameSetup => {
@@ -844,9 +903,13 @@ impl App {
             }
             Message::Imported(Some(Ok(s))) => {
                 if self.keys_ready() {
-                    self.load_setup(&s, "Imported");
-                    self.setup_sel = None;
+                    return self.confirm_load(s, "Imported", None);
                 }
+            }
+            Message::ApplySetup(s, how, sel) => {
+                self.dialog = None;
+                self.load_setup(&s, how);
+                self.setup_sel = sel;
             }
             Message::Imported(Some(Err(e))) => self.notice = Some(e),
             Message::Imported(None) | Message::Exported(None) => {}
@@ -1194,6 +1257,57 @@ mod tests {
         let notice = app.notice.clone().unwrap_or_default();
         std::fs::remove_file(blocker).unwrap();
         assert!(notice.starts_with("Couldn't save"), "{notice}");
+    }
+
+    fn one_macro() -> crate::proto::macros::Macro {
+        crate::proto::macros::Macro { name: "m".into(), events: vec![], mode: 0, count: 0, even: None }
+    }
+
+    #[test]
+    fn undo_all_asks_before_dropping_unsaved_macros() {
+        let mut app = test_app("undo-macros");
+        app.state.macros = vec![one_macro()];
+        let _ = app.update(Message::UndoAll);
+        assert!(app.dialog.is_some());
+        assert_eq!(app.state.macros, vec![one_macro()]);
+        let _ = app.update(Message::UndoAllNow);
+        assert!(app.state.macros.is_empty());
+    }
+
+    #[test]
+    fn undo_all_of_key_changes_needs_no_question() {
+        let mut app = test_app("undo-keys");
+        app.edit[0].as_mut().unwrap().0[1] = Action::Media(0xE2);
+        let _ = app.update(Message::UndoAll);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.changes(), 0);
+    }
+
+    #[test]
+    fn loading_or_importing_over_unsaved_changes_asks_first() {
+        let mut app = test_app("load-over");
+        let setup = store::Setup::new("A".into(), &Layer::defaults(), &Layer::defaults(), vec![]);
+        app.state.setups.push(setup.clone());
+        app.edit[0].as_mut().unwrap().0[1] = Action::Media(0xE2);
+        let _ = app.update(Message::LoadSetup("A".into()));
+        assert!(app.dialog.is_some());
+        assert_eq!(app.changes(), 1);
+        app.dialog = None;
+        let _ = app.update(Message::Imported(Some(Ok(setup))));
+        assert!(app.dialog.is_some());
+        assert_eq!(app.changes(), 1);
+    }
+
+    #[test]
+    fn closing_with_unsaved_changes_or_mid_save_asks_first() {
+        let mut app = test_app("close");
+        app.edit[0].as_mut().unwrap().0[1] = Action::Media(0xE2);
+        let _ = app.update(Message::CloseRequested);
+        assert!(app.dialog.is_some());
+        let mut app = test_app("close-busy");
+        app.saving = true;
+        let _ = app.update(Message::CloseRequested);
+        assert!(app.dialog.is_some());
     }
 
     #[test]
