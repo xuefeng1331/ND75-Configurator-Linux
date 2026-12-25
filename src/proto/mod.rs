@@ -50,9 +50,9 @@ pub fn clock_packet(t: LocalTime) -> Packet {
     p
 }
 
-/// Firmware version from the `04 05` data reply. The format is a guess; check it against `--dump`.
+/// Firmware version from the `04 05` data reply, built the way the website builds it (JS string joining).
 pub fn parse_version(reply: &Packet) -> String {
-    format!("V{}.{}", reply[9], reply[8])
+    format!("V{}{}", reply[9] as u32 * 10, reply[8])
 }
 
 /// Every control-interface report is 64 bytes.
@@ -97,9 +97,13 @@ mod tests {
     #[test]
     fn version_text() {
         let mut r = [0u8; 64];
-        r[8] = 0;
+        // The website joins strings: "V" + r[9]*10 + r[8]. The real ND75 sends 01 01 and shows V101.
+        r[8] = 1;
         r[9] = 1;
-        assert_eq!(parse_version(&r), "V1.0");
+        assert_eq!(parse_version(&r), "V101");
+        r[8] = 0;
+        r[9] = 2;
+        assert_eq!(parse_version(&r), "V200");
     }
 
     #[test]

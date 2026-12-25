@@ -23,13 +23,50 @@ fn ask(t: &mut impl Transport, cmd: u8, count: u8) -> Result<Packet, DeviceError
     Ok(r)
 }
 
-pub fn read_info(t: &mut impl Transport) -> Result<String, DeviceError> {
-    ask(t, proto::INFO, 2)?;
-    let data = t.recv()?;
+/// Open a session. A session left half-read (by a crash or another program) answers 0xFF to everything
+/// until the next END, so on refusal close it and open again.
+fn begin(t: &mut impl Transport, open: u8) -> Result<(), DeviceError> {
+    if ask(t, open, 0)?[3] == 0xFF {
+        ask(t, proto::END, 0)?;
+        ask(t, open, 0)?;
+    }
+    Ok(())
+}
+
+/// Send a read command and take exactly `n` data packets, then close the session.
+/// The keyboard has one reply slot: the command's echo is usually already replaced by the first data
+/// packet when we look, so skip the echo only if it's still there. END answers 1 only when every
+/// packet was taken; anything else means we fell out of step.
+fn read_data(t: &mut impl Transport, cmd: u8, n: usize) -> Result<Vec<Packet>, DeviceError> {
+    t.send(&command(cmd, n as u8))?;
     pause(10);
-    ask(t, proto::END, 0)?;
-    ask(t, proto::INFO_END, 0)?;
-    Ok(proto::parse_version(&data))
+    let first = t.recv()?;
+    let mut data = Vec::with_capacity(n);
+    if first[0] == 4 && first[1] == cmd {
+        if first[3] == 0xFF {
+            ask(t, proto::END, 0)?;
+            return Err(DeviceError::BadReply("the keyboard refused to read (status 255)".into()));
+        }
+    } else {
+        data.push(first);
+    }
+    while data.len() < n {
+        pause(5);
+        data.push(t.recv()?);
+    }
+    pause(20);
+    let end = ask(t, proto::END, 0)?;
+    if end[3] != 1 {
+        return Err(DeviceError::BadReply(format!("the keyboard's replies fell out of step (status {})", end[3])));
+    }
+    Ok(data)
+}
+
+pub fn read_info(t: &mut impl Transport) -> Result<String, DeviceError> {
+    // The real keyboard refuses INFO about half the time unless a session is open first.
+    begin(t, proto::START)?;
+    let data = read_data(t, proto::INFO, 2)?;
+    Ok(proto::parse_version(&data[0]))
 }
 
 pub fn read_layer(t: &mut impl Transport, layer: LayerId) -> Result<Layer, DeviceError> {
@@ -37,19 +74,9 @@ pub fn read_layer(t: &mut impl Transport, layer: LayerId) -> Result<Layer, Devic
         LayerId::Main => proto::READ_MAIN,
         LayerId::Fn => proto::READ_FN,
     };
-    ask(t, proto::START, 0)?;
-    let status = ask(t, cmd, 9)?;
-    if status[3] != 1 {
-        return Err(DeviceError::BadReply(format!("read refused (status {})", status[3])));
-    }
-    let mut packets = [[0u8; 64]; 9];
-    for p in &mut packets {
-        pause(50);
-        *p = t.recv()?;
-    }
-    pause(20);
-    ask(t, proto::END, 0)?;
-    Ok(Layer::from_packets(&packets))
+    begin(t, proto::START)?;
+    let data = read_data(t, cmd, 9)?;
+    Ok(Layer::from_packets(&data.try_into().expect("read_data returns 9 packets")))
 }
 
 pub fn write_layer(t: &mut impl Transport, layer: LayerId, keys: &Layer) -> Result<(), DeviceError> {
@@ -57,7 +84,7 @@ pub fn write_layer(t: &mut impl Transport, layer: LayerId, keys: &Layer) -> Resu
         LayerId::Main => proto::WRITE_MAIN,
         LayerId::Fn => proto::WRITE_FN,
     };
-    ask(t, proto::START, 0)?;
+    begin(t, proto::START)?;
     ask(t, cmd, 9)?;
     for p in keys.to_packets() {
         t.send(&p)?;
@@ -71,7 +98,7 @@ pub fn write_layer(t: &mut impl Transport, layer: LayerId, keys: &Layer) -> Resu
 }
 
 pub fn write_lighting(t: &mut impl Transport, l: &Lighting) -> Result<(), DeviceError> {
-    ask(t, proto::START, 0)?;
+    begin(t, proto::START)?;
     ask(t, proto::WRITE_LIGHT, 1)?;
     t.send(&l.to_packet())?;
     pause(5);
@@ -80,7 +107,7 @@ pub fn write_lighting(t: &mut impl Transport, l: &Lighting) -> Result<(), Device
 }
 
 pub fn set_clock(t: &mut impl Transport, now: LocalTime) -> Result<(), DeviceError> {
-    ask(t, proto::START, 0)?;
+    begin(t, proto::START)?;
     ask(t, proto::CLOCK, 1)?;
     t.send(&proto::clock_packet(now))?;
     pause(5);
@@ -92,7 +119,7 @@ pub fn set_clock(t: &mut impl Transport, now: LocalTime) -> Result<(), DeviceErr
 
 pub fn write_macros(t: &mut impl Transport, macros: &[Macro]) -> Result<(), DeviceError> {
     let packets = macro_packets(macros);
-    ask(t, proto::MACRO_START, 0)?;
+    begin(t, proto::MACRO_START)?;
     ask(t, proto::WRITE_MACROS, packets.len() as u8)?;
     for p in &packets {
         t.send(p)?;
@@ -104,7 +131,7 @@ pub fn write_macros(t: &mut impl Transport, macros: &[Macro]) -> Result<(), Devi
 
 pub fn upload_screen(t: &mut impl Transport, chunks: &[Box<[u8; CHUNK]>], progress: &AtomicU32) -> Result<(), DeviceError> {
     progress.store(0, Ordering::Relaxed);
-    ask(t, proto::START, 0)?;
+    begin(t, proto::START)?;
     let mut cmd = command(proto::SCREEN, 0);
     cmd[2] = 2;
     cmd[8..10].copy_from_slice(&(chunks.len() as u16).to_le_bytes());
@@ -160,10 +187,40 @@ mod tests {
     }
 
     #[test]
-    fn read_layer_rejects_bad_status() {
+    fn read_layer_rejects_refusal() {
         let mut fake = FakeKeyboard::new();
-        fake.status = 0;
+        fake.status = 0xFF;
         assert!(matches!(read_layer(&mut fake, LayerId::Main), Err(DeviceError::BadReply(_))));
+    }
+
+    #[test]
+    fn read_works_with_or_without_status_echo() {
+        for echo in [true, false] {
+            for status in [0, 1] {
+                let mut fake = FakeKeyboard::new();
+                fake.main[0][4..8].copy_from_slice(&[3, 0xE2, 0, 0]);
+                fake.status_echo = echo;
+                fake.status = status;
+                assert_eq!(read_layer(&mut fake, LayerId::Main).unwrap(), Layer::from_packets(&fake.main), "echo {echo} status {status}");
+            }
+        }
+    }
+
+    #[test]
+    fn read_fails_when_end_is_not_confirmed() {
+        let mut fake = FakeKeyboard::new();
+        fake.status_echo = false;
+        fake.main[0][..4].copy_from_slice(&[4, 0x10, 0, 1]); // data that looks like an echo makes the read fall one short
+        assert!(matches!(read_layer(&mut fake, LayerId::Main), Err(DeviceError::BadReply(_))));
+    }
+
+    #[test]
+    fn begin_recovers_from_stuck_session() {
+        let mut fake = FakeKeyboard::new();
+        fake.stuck = true;
+        read_layer(&mut fake, LayerId::Main).unwrap();
+        let cmds: Vec<u8> = fake.sent.iter().map(|p| p[1]).collect();
+        assert_eq!(cmds, [0x18, 0x02, 0x18, 0x10, 0x02]);
     }
 
     #[test]
@@ -213,10 +270,18 @@ mod tests {
     }
 
     #[test]
+    fn info_leaves_session_clean() {
+        let mut fake = FakeKeyboard::new();
+        fake.main[0][4..8].copy_from_slice(&[3, 0xE2, 0, 0]);
+        read_info(&mut fake).unwrap();
+        assert_eq!(read_layer(&mut fake, LayerId::Main).unwrap(), Layer::from_packets(&fake.main));
+    }
+
+    #[test]
     fn info_reads_version() {
         let mut fake = FakeKeyboard::new();
-        assert_eq!(read_info(&mut fake).unwrap(), "V1.0");
+        assert_eq!(read_info(&mut fake).unwrap(), "V100");
         let cmds: Vec<u8> = fake.sent.iter().map(|p| p[1]).collect();
-        assert_eq!(cmds, [0x05, 0x02, 0xF0]);
+        assert_eq!(cmds, [0x18, 0x05, 0x02]);
     }
 }

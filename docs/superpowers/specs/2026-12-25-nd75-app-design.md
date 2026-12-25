@@ -153,7 +153,7 @@ the data packets; send `04 02` (end), read the reply. All other bytes are zero.
 
 | Command | What | Data |
 |---|---|---|
-| `04 05`, `[8]=2` | read device info | reply packet: version = "V" + r[9]*10 + r[8]; then `04 02`, then `04 F0` |
+| `04 05`, `[8]=2` | read device info | two data packets; version = "V" + r[9]*10 + r[8] as JS string joining (bytes `01 01` show as "V101"); then `04 02`, then `04 F0` (the app opens with `04 18` instead and drops `F0`, see below) |
 | `04 10`, `[8]=9` | read Main layer keymap | 9 packets of 64 bytes |
 | `04 26`, `[8]=9` | read Fn layer keymap | 9 packets |
 | `04 11`, `[8]=9` | write Main layer | 9 packets |
@@ -163,6 +163,8 @@ the data packets; send `04 02` (end), read the reply. All other bytes are zero.
 | `04 19` then `04 15`, `[8]=n` | write macros | n packets (layout in the website's macro page) |
 | `04 28`, `[8]=1` | set clock | `00 01 5A yy MM dd hh mm ss 00 wd …` with [62..63] = `AA 55` |
 | `04 72 02`, `[8..9]` = chunk count (LE) | screen upload | chunks go to the screen interface |
+
+**Measured on the real ND75 (firmware V101), 2026-12-25.** The keyboard has one reply slot, and each command replaces what is waiting in it. After a read command the status echo is usually gone already (replaced by the first data packet) by the time the host looks, so the app skips the echo only when it is still there. A session must take exactly the number of data packets it asked for. Then `04 02` answers status 1. If a packet is left unread, END answers 0 and the keyboard refuses everything (status 0xFF) until the next `04 02`. The website gets away with reading one of the two info packets only because it asks for info last. `04 05` without an open session is refused about half the time. So the app opens every exchange with `04 18`, closes and reopens once if that is refused, and treats END ≠ 1 after a read as an error.
 
 Keymaps: 9 packets × 16 slots × 4 bytes. Each physical key maps to (packet, slot) through
 the website's key table (`gk` for Main, `mk` for Fn, Norm variant), e.g. Esc = (0,1),

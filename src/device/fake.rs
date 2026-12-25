@@ -14,8 +14,12 @@ pub struct FakeKeyboard {
     pub lighting: Option<Packet>,
     pub clock: Option<Packet>,
     pub macros: Vec<Packet>,
-    /// Byte 3 of every command reply; 1 means OK.
+    /// Byte 3 of every command reply: 0 busy (what the real echo usually says), 1 OK, 0xFF refused.
     pub status: u8,
+    /// Whether a read command's status echo is still waiting when the host reads (on the real keyboard it's a race).
+    pub status_echo: bool,
+    /// Set when END arrives before all read data was taken; then everything is refused until the next END.
+    pub stuck: bool,
     /// Fail with `Disconnected` once this many reports have gone out.
     pub fail_after: Option<usize>,
     replies: VecDeque<Packet>,
@@ -34,6 +38,8 @@ impl FakeKeyboard {
             clock: None,
             macros: Vec::new(),
             status: 1,
+            status_echo: true,
+            stuck: false,
             fail_after: None,
             replies: VecDeque::new(),
             expecting: None,
@@ -41,10 +47,14 @@ impl FakeKeyboard {
     }
 
     fn reply(&mut self, cmd: u8) {
+        self.reply_with(cmd, if self.stuck { 0xFF } else { self.status });
+    }
+
+    fn reply_with(&mut self, cmd: u8, status: u8) {
         let mut r = [0u8; 64];
         r[0] = 4;
         r[1] = cmd;
-        r[3] = self.status;
+        r[3] = status;
         self.replies.push_back(r);
     }
 
@@ -79,15 +89,33 @@ impl Transport for FakeKeyboard {
             return Ok(());
         }
         let (cmd, count) = (p[1], p[8] as usize);
-        self.reply(cmd);
+        if cmd == proto::END {
+            let unread = !self.replies.is_empty();
+            self.replies.clear();
+            let status = if unread && !self.stuck { 0 } else { 1 };
+            self.stuck = !self.stuck && unread;
+            self.reply_with(cmd, status);
+            return Ok(());
+        }
+        self.replies.clear(); // one reply slot: a new command replaces whatever was waiting
+        let refused = self.stuck || self.status == 0xFF;
+        let is_read = matches!(cmd, proto::READ_MAIN | proto::READ_FN | proto::INFO);
+        if !is_read || self.status_echo || refused {
+            self.reply(cmd);
+        }
+        if refused {
+            return Ok(());
+        }
         match cmd {
             proto::READ_MAIN => self.replies.extend(self.main),
             proto::READ_FN => self.replies.extend(self.fn_),
             proto::INFO => {
+                // Like the real ND75: the version packet, then an empty one; both must be read.
                 let mut v = [0u8; 64];
                 v[8] = 0;
                 v[9] = 1;
                 self.replies.push_back(v);
+                self.replies.push_back([0; 64]);
             }
             proto::WRITE_MAIN | proto::WRITE_FN | proto::WRITE_LIGHT | proto::CLOCK | proto::WRITE_MACROS if count > 0 => {
                 self.expecting = Some((cmd, count));
