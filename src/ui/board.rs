@@ -327,7 +327,11 @@ impl canvas::Program<Message> for Board<'_> {
             Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => feel.mods = *m,
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 feel.down = over;
-                return Some(canvas::Action::publish(Message::KeyClicked { key: over?, add: feel.mods.shift() }).and_capture());
+                let add = feel.mods.shift();
+                // Beside a key the click goes on to the background, which lets go of the selected keys.
+                // While picking several it stops here: that was a near miss.
+                let Some(key) = over else { return (add && cursor.is_over(bounds)).then(canvas::Action::capture) };
+                return Some(canvas::Action::publish(Message::KeyClicked { key, add }).and_capture());
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if feel.down.take().is_some() => return Some(canvas::Action::request_redraw()),
             Event::Window(window::Event::RedrawRequested(now)) => {

@@ -17,6 +17,9 @@ use crate::proto::screen::{CHUNK, H, W, screen_chunks};
 /// A picture opened for the screen.
 pub struct Loaded {
     pub name: String,
+    pub path: PathBuf,
+    /// The part to show at first.
+    pub crop: Crop,
     pub picture: Picture,
     /// Each whole frame, scaled down for the preview.
     pub frames: Vec<Handle>,
@@ -32,12 +35,12 @@ impl std::fmt::Debug for Loaded {
     }
 }
 
-pub fn open(path: &Path, name: String) -> Result<Loaded, String> {
+pub fn open(path: &Path, name: String, crop: Crop) -> Result<Loaded, String> {
     let picture = picture::load(path)?;
     // One still can afford more detail than up to 60 frames.
     let detail = if picture.frames.len() == 1 { 3.0 } else { 1.5 };
     let frames = picture.frames.iter().map(|f| picture::preview(f, detail)).map(|s| Handle::from_rgba(s.width(), s.height(), s.into_raw())).collect();
-    Ok(Loaded { name, delays: picture::delays(&picture), size: picture.frames[0].dimensions(), picture, frames })
+    Ok(Loaded { name, path: path.into(), crop, delays: picture::delays(&picture), size: picture.frames[0].dimensions(), picture, frames })
 }
 
 /// The website's own screen GIF, copied here at install.
@@ -213,7 +216,6 @@ pub fn center(app: &App) -> Element<'_, Message> {
         } else {
             let what = column![
                 t("No picture yet", 16).font(SEMIBOLD),
-                t("PNG, JPEG, GIF,\nWebP, BMP or TIFF", 13).color(MUTED).align_x(Alignment::Center),
                 space().height(8),
                 small("Choose picture…", primary).press(app.sending.is_none().then_some(Message::ChoosePicture)),
             ];

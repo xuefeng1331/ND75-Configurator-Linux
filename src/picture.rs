@@ -119,7 +119,7 @@ fn on_black(mut img: RgbaImage) -> RgbaImage {
 pub const MAX_ZOOM: f32 = 4.0;
 
 /// Which part of the picture goes on the screen.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Crop {
     /// 1 just covers the screen.
     pub zoom: f32,

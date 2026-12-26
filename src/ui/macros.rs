@@ -184,16 +184,16 @@ fn fixed<'a>(value: impl ToString) -> Element<'a, Message> {
 }
 
 /// What the page shows when no macro is open.
-fn empty<'a>(title: &'a str, what: &'a str, new: &'a str) -> Element<'a, Message> {
-    container(column![t(title, 20).font(SEMIBOLD), prose(what), space().height(8), big(new, primary).press(Message::MacroAdd)].spacing(8).align_x(Alignment::Center)).center(Fill).into()
+fn empty<'a>(title: &'a str, what: Option<&'a str>, new: &'a str) -> Element<'a, Message> {
+    container(column![t(title, 20).font(SEMIBOLD), what.map(prose), space().height(8), big(new, primary).press(Message::MacroAdd)].spacing(8).align_x(Alignment::Center)).center(Fill).into()
 }
 
 pub fn center(app: &App) -> Element<'_, Message> {
     let Some(i) = app.macro_at() else {
         return if app.state.macros.is_empty() {
-            empty("No macros yet", "A macro types a series of keystrokes when you press one key.", "Add macro")
+            empty("No macros yet", Some("A macro types a series of keystrokes when you press one key."), "Add macro")
         } else {
-            empty("Choose a macro", "Click one in the list to see and change its keys.", "Add another macro")
+            empty("Choose a macro", None, "Add another macro")
         };
     };
     let m = &app.state.macros[i];

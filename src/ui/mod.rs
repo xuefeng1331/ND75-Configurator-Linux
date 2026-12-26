@@ -50,6 +50,8 @@ pub enum Message {
     Page(Page),
     Layer(LayerId),
     KeyClicked { key: usize, add: bool },
+    /// Let go of the selected keys.
+    Unselect,
     UndoAll,
     CopyCommand,
     Search(String),
@@ -90,7 +92,8 @@ pub enum Message {
     PictureLoaded(Option<Result<std::sync::Arc<screen::Loaded>, String>>),
     Crop(crate::picture::Crop),
     SendPicture,
-    PictureSent(Result<(), DeviceError>),
+    /// With what to remember it by, if the app could copy it.
+    PictureSent(Result<(), DeviceError>, Option<store::Sent>),
     SyncClock,
     ClockSet(Result<(), DeviceError>),
     DragStart(usize),
@@ -699,8 +702,15 @@ impl App {
                 self.page = p;
                 self.adder = None;
                 self.toasts.page_changed();
+                if let (Page::Screen, None, None, Some(last)) = (p, &self.screen, self.screen_loading, self.state.picture.clone()) {
+                    self.screen_loading = Some("Opening…");
+                    let file = store::picture_file(&self.config);
+                    // Nobody asked for it, so a copy that can't be read brings no message.
+                    return Task::perform(screen::in_background(move || screen::open(&file, last.name, last.crop).ok()), |p| Message::PictureLoaded(p.flatten().map(|p| Ok(std::sync::Arc::new(p)))));
+                }
             }
             Message::Layer(id) => self.layer = id,
+            Message::Unselect => self.selected.clear(),
             Message::KeyClicked { key, add } => {
                 if add {
                     if let Some(at) = self.selected.iter().position(|&k| k == key) {
@@ -937,7 +947,7 @@ impl App {
                             let file = rfd::AsyncFileDialog::new().add_filter("Pictures", &endings).pick_file().await?;
                             (file.path().to_path_buf(), file.file_name())
                         };
-                        screen::in_background(move || screen::open(&path, name).map(std::sync::Arc::new)).await
+                        screen::in_background(move || screen::open(&path, name, Default::default()).map(std::sync::Arc::new)).await
                     },
                     Message::PictureLoaded,
                 );
@@ -945,7 +955,7 @@ impl App {
             Message::PictureLoaded(result) => {
                 self.screen_loading = None;
                 match result {
-                    Some(Ok(p)) => (self.screen, self.screen_crop) = (Some(p), Default::default()),
+                    Some(Ok(p)) => (self.screen_crop, self.screen) = (p.crop, Some(p)),
                     Some(Err(e)) => self.toasts.push(Kind::Error, e),
                     None => {}
                 }
@@ -955,26 +965,37 @@ impl App {
                 if let (Some(p), true, None) = (self.screen.clone(), self.connected(), self.sending) {
                     self.sending = Some(screen::chunk_count(p.picture.frames.len()));
                     self.worker.progress.store(0, std::sync::atomic::Ordering::Relaxed);
-                    let (crop, worker) = (self.screen_crop, self.worker.clone());
+                    let (crop, worker, dir) = (self.screen_crop, self.worker.clone(), self.config.clone());
                     return Task::perform(
                         async move {
-                            let chunks = screen::in_background(move || screen::chunks(&p.picture, crop)).await.unwrap_or_default();
-                            match worker.request(Job::Upload(chunks)).await {
+                            let sent = store::Sent { name: p.name.clone(), crop };
+                            let prepare = move || (screen::chunks(&p.picture, crop), store::copy_picture(&dir, &p.path).is_ok());
+                            let (chunks, copied) = screen::in_background(prepare).await.unwrap_or_default();
+                            let result = match worker.request(Job::Upload(chunks)).await {
                                 Reply::Done(r) => r,
                                 _ => Ok(()),
-                            }
+                            };
+                            (result, copied.then_some(sent))
                         },
-                        Message::PictureSent,
+                        |(result, sent)| Message::PictureSent(result, sent),
                     );
                 }
             }
-            Message::PictureSent(result) => {
+            Message::PictureSent(result, sent) => {
                 self.sending = None;
+                let kept = store::keep_picture(&self.config, result.is_ok()).is_ok();
                 if let Err(e) = &result {
                     self.note_lost(e);
                 }
                 match result {
-                    Ok(()) => self.toasts.push(Kind::Good, "Picture sent to the keyboard"),
+                    Ok(()) => {
+                        self.toasts.push(Kind::Good, "Picture sent to the keyboard");
+                        self.state.picture = sent.filter(|_| kept);
+                        if self.state.picture.is_none() {
+                            self.toasts.push(Kind::Warning, "The app couldn't keep a copy of the picture, so it won't be here next time.");
+                        }
+                        self.remember();
+                    }
                     Err(e) => self.toasts.push(Kind::Error, format!("Couldn't send the picture: {e}")),
                 }
             }
@@ -1400,7 +1421,9 @@ impl App {
             Page::Macros => ("macros", self.macro_at()),
             Page::Screen => ("screen", None),
         };
-        container(wrap(container(content).width(Fill).height(Fill)).shows(motion::key(which), self.page as i32, self.desk())).padding(PAD).into()
+        let page = container(wrap(container(content).width(Fill).height(Fill)).shows(motion::key(which), self.page as i32, self.desk())).padding(PAD);
+        let area = mouse_area(page);
+        if self.page == Page::Keys && !self.selected.is_empty() { area.on_press(Message::Unselect).into() } else { area.into() }
     }
 
     fn desk(&self) -> Desk {
@@ -1431,11 +1454,10 @@ impl App {
     /// The layer switch, a drawing of the board and a line of help, all in the same places whatever the drawing shows.
     fn keys_page<'a, P: canvas::Program<Message> + 'a>(&self, board: impl Fn(f32) -> canvas::Canvas<P, Message> + 'a, instead: Option<&'static str>) -> Element<'a, Message> {
         let (at, on) = (self.thumb(Thumb::Layer), index(self.layer));
-        // The help fades out and the other layer's fades in, along with the switch.
+        // The Fn layer's help fades in along with the switch.
         let (help, strong) = match instead {
             Some(what) => (what, 1.0),
-            None if at < 0.5 => ("Click a key to change what it does. Shift-click to pick several.", 1.0 - 2.0 * at),
-            None => ("Fn combinations stop working? Press Fn+Win once to put the keyboard back in its normal mode.", 2.0 * at - 1.0),
+            None => ("Fn combinations stop working? Press Fn+Win once to put the keyboard back in its normal mode.", at),
         };
         board_page(move |u| {
             let layers = segments([("Main layer", Some(Message::Layer(LayerId::Main))), ("Fn layer", Some(Message::Layer(LayerId::Fn)))], on, at, 104.0);
@@ -1684,6 +1706,47 @@ mod tests {
             let _ = app.update(Message::Page(p));
             assert_eq!(app.toasts.texts(), ["The keyboard was unplugged"]);
         }
+    }
+
+    #[test]
+    fn a_click_beside_the_keys_lets_go_of_them() {
+        let mut app = test_app("let-go");
+        let _ = app.update(Message::KeyClicked { key: 3, add: false });
+        let _ = app.update(Message::KeyClicked { key: 5, add: true });
+        assert_eq!(app.selected, [3, 5]);
+        let _ = app.update(Message::Unselect);
+        assert!(app.selected.is_empty());
+    }
+
+    #[test]
+    fn the_last_picture_sent_is_back_after_a_restart() {
+        let mut app = test_app("last-picture");
+        let file = app.config.with_extension("png");
+        image::RgbaImage::from_pixel(270, 960, image::Rgba([9, 8, 7, 255])).save(&file).unwrap();
+        let crop = crate::picture::Crop { zoom: 2.0, pan: (0.0, 0.5) };
+        let sent = || Some(store::Sent { name: "cat.png".into(), crop });
+
+        // One that didn't arrive is not remembered.
+        store::copy_picture(&app.config, &file).unwrap();
+        let _ = app.update(Message::PictureSent(Err(DeviceError::BadReply("refused".into())), sent()));
+        assert_eq!(app.state.picture, None);
+
+        store::copy_picture(&app.config, &file).unwrap();
+        let _ = app.update(Message::PictureSent(Ok(()), sent()));
+        std::fs::remove_file(&file).unwrap(); // the app has its own copy
+
+        let mut app = App::new(app.config.clone());
+        assert_eq!(app.state.picture, sent());
+        let _ = app.update(Message::Page(Page::Screen));
+        assert!(app.screen_loading.is_some(), "opened with the page");
+        let last = screen::open(&store::picture_file(&app.config), "cat.png".into(), crop).unwrap();
+        assert_eq!(last.size, (270, 960));
+        let _ = app.update(Message::PictureLoaded(Some(Ok(std::sync::Arc::new(last)))));
+        assert_eq!(app.screen_crop, crop);
+
+        // Without a copy the old one would show the wrong picture.
+        let _ = app.update(Message::PictureSent(Ok(()), None));
+        assert_eq!(app.state.picture, None);
     }
 
     #[test]

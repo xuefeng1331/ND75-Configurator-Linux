@@ -1,4 +1,4 @@
-//! What the app remembers between runs: saved setups, macros, lighting per effect.
+//! What the app remembers between runs: saved setups, macros, the lighting and the picture last sent.
 
 use std::fs;
 use std::io;
@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::picture::Crop;
 use crate::proto::lighting::{EFFECTS, Lighting};
 use crate::proto::macros::Macro;
 use crate::proto::{Action, Layer, LayerId};
@@ -15,7 +16,7 @@ use crate::proto::{Action, Layer, LayerId};
 pub struct State {
     pub setups: Vec<Setup>,
     pub macros: Vec<Macro>,
-    /// One entry per effect, so each effect keeps its own colour and speed.
+    /// One entry per effect. Each keeps its own colour and speed until the app closes; after that only `effect` does.
     pub lighting: Vec<Lighting>,
     pub effect: u8,
     pub macros_written_once: bool,
@@ -24,6 +25,15 @@ pub struct State {
     /// A macro write failed partway, so the keyboard may hold half of it: the macros count as unsaved
     /// until the next successful write.
     pub macros_unknown: bool,
+    /// The picture last sent to the keyboard, which can't be read back.
+    pub picture: Option<Sent>,
+}
+
+/// What goes with the copy in `picture_file`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Sent {
+    pub name: String,
+    pub crop: Crop,
 }
 
 impl Default for State {
@@ -36,6 +46,7 @@ impl Default for State {
             macros_written_once: false,
             macros_on_keyboard: vec![],
             macros_unknown: false,
+            picture: None,
         }
     }
 }
@@ -87,6 +98,9 @@ pub fn load(dir: &Path) -> (State, Option<PathBuf>) {
             if s.effect as usize >= EFFECTS.len() {
                 s.effect = 0;
             }
+            for i in (0..EFFECTS.len()).filter(|&i| i != s.effect as usize) {
+                s.lighting[i] = Lighting::default_for(i as u8);
+            }
             (s, None)
         }
         _ => (State::default(), keep_aside(dir, &path)),
@@ -105,6 +119,25 @@ pub fn save(dir: &Path, s: &State) -> io::Result<()> {
     let tmp = dir.join("state.json.tmp");
     fs::write(&tmp, serde_json::to_string_pretty(s)?)?;
     fs::rename(tmp, dir.join("state.json"))
+}
+
+/// The app's own copy of the picture last sent: the file that was chosen may move or change.
+pub fn picture_file(dir: &Path) -> PathBuf {
+    dir.join("screen-picture")
+}
+
+/// Copies a picture that is about to be sent.
+pub fn copy_picture(dir: &Path, from: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join("screen-picture.tmp");
+    let _ = fs::remove_file(&tmp); // one left by a crash may be read-only, as its original was
+    fs::copy(from, tmp).map(|_| ())
+}
+
+/// Makes that copy the picture last sent, or drops it if the picture didn't arrive.
+pub fn keep_picture(dir: &Path, arrived: bool) -> io::Result<()> {
+    let tmp = dir.join("screen-picture.tmp");
+    if arrived { fs::rename(tmp, picture_file(dir)) } else { fs::remove_file(tmp) }
 }
 
 pub fn export_setup(path: &Path, setup: &Setup) -> io::Result<()> {
@@ -214,6 +247,22 @@ mod tests {
         assert_eq!(back.setups[0].layer(LayerId::Main), main);
         assert_eq!((back.effect, back.macros_written_once), (7, true));
         assert!(!dir.join("state.json.tmp").exists());
+    }
+
+    #[test]
+    fn only_the_last_effect_keeps_its_settings() {
+        let dir = temp("last-effect");
+        let mut s = State::default();
+        for l in &mut s.lighting {
+            (l.rgb, l.brightness) = ([1, 2, 3], 1);
+        }
+        s.effect = 7;
+        save(&dir, &s).unwrap();
+        let (back, _) = load(&dir);
+        assert_eq!(back.lighting[7], s.lighting[7]);
+        for i in (0..EFFECTS.len()).filter(|&i| i != 7) {
+            assert_eq!(back.lighting[i], Lighting::default_for(i as u8), "effect {i}");
+        }
     }
 
     #[test]

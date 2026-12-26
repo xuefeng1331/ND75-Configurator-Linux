@@ -6,10 +6,10 @@ I got bored of my keyboard's limited support. The Chilkey ND75 has no app, only 
 
 ## What it can do
 
-- **Keys:** change what any key does, on the normal layer and the Fn layer.
+- **Keys:** change what any key does, on the normal layer and the Fn layer. Hold Shift to pick several keys at once.
 - **Lighting:** 19 light effects, with colour, brightness, speed and direction.
 - **Macros:** record your typing or build it key by key, then put it on a key.
-- **Screen:** put your own picture or GIF on the keyboard's little screen, and set its clock.
+- **Screen:** put your own picture or GIF on the keyboard's little screen, and set its clock. The app remembers the last one it sent.
 - **Saved setups:** save your keys and macros under a name, and load them again later.
 
 ![Lighting](docs/screenshots/lighting.png)
