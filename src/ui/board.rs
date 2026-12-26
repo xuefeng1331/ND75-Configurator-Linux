@@ -99,14 +99,29 @@ pub fn dark(k: &PhysKey) -> bool {
     !matches!(k.default, Action::Key { mods: 0, usage: 0x04..=0x27 | 0x2C..=0x38 | 0x3A..=0x3D | 0x42..=0x45 })
 }
 
-fn cap_rect(k: &PhysKey, u: f32) -> Rectangle {
+pub fn cap_rect(k: &PhysKey, u: f32) -> Rectangle {
     Rectangle::new(Point::new(rim(u) + (k.x * u).round() + 2.0, rim(u) + (k.y * u).round() + 2.0), Size::new((k.w * u).round() - 4.0, u - 4.0))
 }
 
 /// A part of the case in whole pixels, `grow` bigger on every side.
-fn part(r: Rectangle, u: f32, grow: f32) -> Rectangle {
+pub fn part(r: Rectangle, u: f32, grow: f32) -> Rectangle {
     let at = |v: f32| rim(u) + (v * u).round();
     Rectangle::new(Point::new(at(r.x) - grow, at(r.y) - grow), Size::new((r.width * u).round() + 2.0 * grow, (r.height * u).round() + 2.0 * grow))
+}
+
+/// The openings, then the metal left standing in them: middle and half size, in key units from the keyboard's middle.
+pub fn openings(u: f32) -> [[f32; 4]; 8] {
+    let half = size_for(u) * 0.5;
+    let holes = WELLS.map(|r| part(r, u, slack(u)));
+    let isles = ISLES.map(|r| part(r, u, -2.0));
+    std::array::from_fn(|i| {
+        let r = *holes.iter().chain(&isles).nth(i).expect("six openings and two isles");
+        [(r.center_x() - half.width) / u, (r.center_y() - half.height) / u, r.width / 2.0 / u, r.height / 2.0 / u]
+    })
+}
+
+fn slack(u: f32) -> f32 {
+    (SLACK * u).round()
 }
 
 fn rounded(r: Rectangle, radius: f32) -> Path {
@@ -130,9 +145,8 @@ fn draw_case(f: &mut Frame, u: f32) {
     // The edge catches the light from above, and the chamfer inside it a little less.
     hairline(f, case, 0.34 * u, light(0.13));
     hairline(f, case.shrink((0.07 * u).round()), 0.28 * u, light(0.035));
-    let slack = (SLACK * u).round();
     for r in WELLS {
-        let r = part(r, u, slack);
+        let r = part(r, u, slack(u));
         f.fill(&rounded(r, 0.1 * u), WELL);
         // The lower lip of an opening shines where the light falls on it.
         f.fill_rectangle(Point::new(r.x + 0.1 * u, r.y + r.height), Size::new(r.width - 0.2 * u, 1.0), light(0.08));
@@ -156,13 +170,13 @@ fn draw_glow(f: &mut Frame, r: Rectangle, u: f32, light: Color, strength: f32) {
 }
 
 /// Corner radius of a cap, in key units.
-const CORNER: f32 = 0.09;
+pub const CORNER: f32 = 0.09;
 
 /// How far a cap's top stands in from its foot, in key units: at the sides, the far edge and the near one.
 pub const DISH: [f32; 3] = [0.1, 0.05, 0.15];
 
 /// The top of a cap.
-fn face_of(r: Rectangle, u: f32) -> Rectangle {
+pub fn face_of(r: Rectangle, u: f32) -> Rectangle {
     let [side, far, near] = DISH.map(|v| (v * u).round());
     Rectangle::new(Point::new(r.x + side, r.y + far), Size::new(r.width - 2.0 * side, r.height - far - near))
 }
@@ -181,45 +195,22 @@ fn draw_cap(f: &mut Frame, r: Rectangle, u: f32, side: Color, top: Color) {
     f.stroke(&edge, Stroke::default().with_color(Color { a: 0.55, ..shade(top, 0.06) }).with_width(1.0));
 }
 
-/// The symbol printed before a key's word, or instead of one.
-fn draw_mark(f: &mut Frame, id: &str, r: Rectangle, u: f32, color: Color) -> f32 {
-    let line = Stroke::default().with_color(color).with_width((0.045 * u).max(1.0)).with_line_cap(canvas::LineCap::Round).with_line_join(canvas::LineJoin::Round);
+/// The symbol printed before a key's word, or instead of one: its lines (points, and whether they close), and how far
+/// it pushes the word, in key units.
+pub fn mark(id: &str, r: Rectangle, u: f32) -> (Vec<(Vec<Point>, bool)>, f32) {
     let face = face_of(r, u);
     let (x, y) = (face.x + 0.1 * u, face.center_y());
-    let at = |dx: f32, dy: f32| Point::new(x + dx * u, y + dy * u);
-    let mut draw = |points: &[(f32, f32)], close: bool| {
-        let path = Path::new(|p| {
-            p.move_to(at(points[0].0, points[0].1));
-            points[1..].iter().for_each(|q| p.line_to(at(q.0, q.1)));
-            if close {
-                p.close();
-            }
-        });
-        f.stroke(&path, line);
-    };
+    let line = |points: &[(f32, f32)], close: bool| (points.iter().map(|p| Point::new(x + p.0 * u, y + p.1 * u)).collect::<Vec<_>>(), close);
     match id {
-        "backspace" => {
-            draw(&[(0.2, 0.0), (0.0, 0.0)], false);
-            draw(&[(0.07, -0.07), (0.0, 0.0), (0.07, 0.07)], false);
-            0.31
-        }
-        "enter" => {
-            draw(&[(0.27, -0.11), (0.27, 0.03), (0.0, 0.03)], false);
-            draw(&[(0.08, -0.05), (0.0, 0.03), (0.08, 0.11)], false);
-            0.38
-        }
-        "lshift" | "rshift" => {
-            draw(&[(0.13, -0.17), (0.27, -0.02), (0.19, -0.02), (0.19, 0.15), (0.07, 0.15), (0.07, -0.02), (0.0, -0.02)], true);
-            0.38
-        }
+        "backspace" => (vec![line(&[(0.2, 0.0), (0.0, 0.0)], false), line(&[(0.07, -0.07), (0.0, 0.0), (0.07, 0.07)], false)], 0.31),
+        "enter" => (vec![line(&[(0.27, -0.11), (0.27, 0.03), (0.0, 0.03)], false), line(&[(0.08, -0.05), (0.0, 0.03), (0.08, 0.11)], false)], 0.38),
+        "lshift" | "rshift" => (vec![line(&[(0.13, -0.17), (0.27, -0.02), (0.19, -0.02), (0.19, 0.15), (0.07, 0.15), (0.07, -0.02), (0.0, -0.02)], true)], 0.38),
         "tab" => {
-            for (y, from, to, stop) in [(-0.28, 0.26, 0.05, 0.0), (0.28, 0.0, 0.21, 0.26)] {
+            let arrow = |(y, from, to, stop): (f32, f32, f32, f32)| {
                 let back = 0.06 * f32::signum(from - to);
-                draw(&[(from, y), (to, y)], false);
-                draw(&[(to + back, y - 0.06), (to, y), (to + back, y + 0.06)], false);
-                draw(&[(stop, y - 0.07), (stop, y + 0.07)], false);
-            }
-            0.0
+                [line(&[(from, y), (to, y)], false), line(&[(to + back, y - 0.06), (to, y), (to + back, y + 0.06)], false), line(&[(stop, y - 0.07), (stop, y + 0.07)], false)]
+            };
+            ([(-0.28, 0.26, 0.05, 0.0), (0.28, 0.0, 0.21, 0.26)].into_iter().flat_map(arrow).collect(), 0.0)
         }
         "left" | "right" | "up" | "down" => {
             // Big and in the middle, pointing where the key goes.
@@ -232,25 +223,26 @@ fn draw_mark(f: &mut Frame, id: &str, r: Rectangle, u: f32, color: Color) -> f32
             };
             let tip = Point::new(c.x + dx, c.y + dy);
             let wing = |side: f32| Point::new(tip.x - 0.5 * dx - 0.5 * dy * side, tip.y - 0.5 * dy - 0.5 * dx * side);
-            f.stroke(&Path::line(Point::new(c.x - dx, c.y - dy), tip), line);
-            f.stroke(&Path::new(|p| { p.move_to(wing(1.0)); p.line_to(tip); p.line_to(wing(-1.0)); }), line);
-            0.0
+            (vec![(vec![Point::new(c.x - dx, c.y - dy), tip], false), (vec![wing(1.0), tip, wing(-1.0)], false)], 0.0)
         }
-        _ => 0.0,
+        _ => (vec![], 0.0),
     }
 }
 
-/// What's on a cap, where the real caps have it: letters big in the corner, words small and halfway down.
-fn draw_legend(f: &mut Frame, r: Rectangle, u: f32, k: &PhysKey, content: &str, printed: bool, color: Color) {
-    if content.is_empty() {
-        return;
-    }
+/// How thick a symbol's lines are.
+pub fn mark_width(u: f32) -> f32 {
+    (0.045 * u).max(1.0)
+}
+
+/// A symbol that stands for the whole legend.
+pub fn only_mark(content: &str) -> bool {
+    content.chars().next().is_some_and(|c| ('\u{2190}'..='\u{2193}').contains(&c))
+}
+
+/// Where and how a legend is written on the cap at `r`, `past` a symbol: letters big in the corner, words small and
+/// halfway down, as on the real caps.
+pub fn lettering(r: Rectangle, u: f32, content: &str, past: f32) -> canvas::Text {
     let face = face_of(r, u);
-    // The symbols belong to what's printed; a key that does something else says it in words.
-    let past = if printed && content == k.legend { draw_mark(f, k.id, r, u, color) } else { 0.0 };
-    if printed && content.chars().next().is_some_and(|c| ('\u{2190}'..='\u{2193}').contains(&c)) {
-        return;
-    }
     let short = content.lines().all(|l| l.chars().count() == 1);
     let (size, line, font) = match (short, content.contains('\n')) {
         (true, false) => (0.36, 1.1, SEMIBOLD),
@@ -258,17 +250,40 @@ fn draw_legend(f: &mut Frame, r: Rectangle, u: f32, k: &PhysKey, content: &str, 
         (false, _) => (0.235, 1.05, CAP_FONT),
     };
     let (x, y, align) = if short { (0.1 * u, face.y + 0.03 * u, Vertical::Top) } else { ((0.08 + past) * u, face.center_y(), Vertical::Center) };
-    f.fill_text(canvas::Text {
+    canvas::Text {
         content: content.to_string(),
         position: Point::new((face.x + x).round(), y.round()),
-        max_width: face.width - x,
-        color,
+        // A short word is never broken in two, however small the keyboard is drawn.
+        max_width: if content.chars().count() <= 6 { f32::INFINITY } else { face.width - x },
         size: (size * u).round().into(),
         line_height: iced::widget::text::LineHeight::Relative(line),
         font,
         align_y: align,
         ..Default::default()
-    });
+    }
+}
+
+/// What's on a cap.
+fn draw_legend(f: &mut Frame, r: Rectangle, u: f32, k: &PhysKey, content: &str, printed: bool, color: Color) {
+    if content.is_empty() {
+        return;
+    }
+    // The symbols belong to what's printed; a key that does something else says it in words.
+    let (lines, past) = if printed && content == k.legend { mark(k.id, r, u) } else { (vec![], 0.0) };
+    let pen = Stroke::default().with_color(color).with_width(mark_width(u)).with_line_cap(canvas::LineCap::Round).with_line_join(canvas::LineJoin::Round);
+    for (points, close) in lines {
+        let path = Path::new(|p| {
+            p.move_to(points[0]);
+            points[1..].iter().for_each(|q| p.line_to(*q));
+            if close {
+                p.close();
+            }
+        });
+        f.stroke(&path, pen);
+    }
+    if !(printed && only_mark(content)) {
+        f.fill_text(canvas::Text { color, ..lettering(r, u, content, past) });
+    }
 }
 
 impl Board<'_> {

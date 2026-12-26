@@ -48,7 +48,8 @@ fn begin(t: &mut impl Transport, open: u8) -> Result<(), DeviceError> {
 /// The keyboard has one reply slot: the command's echo is usually already replaced by the first data
 /// packet when we look, so skip the echo only if it's still there. END answers 1 only when every
 /// packet was taken; anything else means we fell out of step.
-fn read_data(t: &mut impl Transport, cmd: u8, n: usize) -> Result<Vec<Packet>, DeviceError> {
+/// `took` counts the packets as they come.
+fn read_data(t: &mut impl Transport, cmd: u8, n: usize, took: &AtomicU32) -> Result<Vec<Packet>, DeviceError> {
     t.send(&command(cmd, n as u8))?;
     pause(10);
     let first = t.recv()?;
@@ -60,10 +61,12 @@ fn read_data(t: &mut impl Transport, cmd: u8, n: usize) -> Result<Vec<Packet>, D
         }
     } else {
         data.push(first);
+        took.fetch_add(1, Ordering::Relaxed);
     }
     while data.len() < n {
         pause(5);
         data.push(t.recv()?);
+        took.fetch_add(1, Ordering::Relaxed);
     }
     pause(20);
     let end = ask(t, proto::END, 0)?;
@@ -76,17 +79,21 @@ fn read_data(t: &mut impl Transport, cmd: u8, n: usize) -> Result<Vec<Packet>, D
 pub fn read_info(t: &mut impl Transport) -> Result<String, DeviceError> {
     // The real keyboard refuses INFO about half the time unless a session is open first.
     begin(t, proto::START)?;
-    let data = read_data(t, proto::INFO, 2)?;
+    let data = read_data(t, proto::INFO, 2, &AtomicU32::new(0))?;
     Ok(proto::parse_version(&data[0]))
 }
 
 pub fn read_layer(t: &mut impl Transport, layer: LayerId) -> Result<Layer, DeviceError> {
+    read_layer_counting(t, layer, &AtomicU32::new(0))
+}
+
+pub fn read_layer_counting(t: &mut impl Transport, layer: LayerId, took: &AtomicU32) -> Result<Layer, DeviceError> {
     let cmd = match layer {
         LayerId::Main => proto::READ_MAIN,
         LayerId::Fn => proto::READ_FN,
     };
     begin(t, proto::START)?;
-    let data = read_data(t, cmd, 9)?;
+    let data = read_data(t, cmd, 9, took)?;
     Ok(Layer::from_packets(&data.try_into().expect("read_data returns 9 packets")))
 }
 
@@ -268,6 +275,13 @@ mod tests {
         let mut fake = FakeKeyboard::new();
         fake.fail_after = Some(5);
         assert_eq!(write_layer(&mut fake, LayerId::Main, &sample_layer()), Err(DeviceError::Disconnected));
+    }
+
+    #[test]
+    fn reading_a_layer_counts_its_nine_packets() {
+        let (mut fake, took) = (FakeKeyboard::new(), AtomicU32::new(1));
+        read_layer_counting(&mut fake, LayerId::Main, &took).unwrap();
+        assert_eq!(took.load(Ordering::Relaxed), 10);
     }
 
     #[test]

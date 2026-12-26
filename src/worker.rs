@@ -1,6 +1,6 @@
 //! The one thread that talks to the keyboard. The UI sends it jobs and awaits the replies.
 
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 
 use iced::futures::channel::oneshot;
@@ -43,22 +43,25 @@ pub struct Worker {
     jobs: mpsc::Sender<(Job, oneshot::Sender<Reply>)>,
     /// Chunks sent so far by the running picture upload.
     pub progress: Arc<AtomicU32>,
+    /// What has been read of the keyboard: 1 for its name, then every packet of its two layers.
+    pub read: Arc<AtomicU32>,
 }
 
 impl Worker {
     pub fn start() -> Worker {
         let (jobs, inbox) = mpsc::channel::<(Job, oneshot::Sender<Reply>)>();
         let progress = Arc::new(AtomicU32::new(0));
-        let shared = progress.clone();
+        let read = Arc::new(AtomicU32::new(0));
+        let (shared, taken) = (progress.clone(), read.clone());
         std::thread::spawn(move || {
             // The open keyboard and its firmware version.
             let mut keyboard: Option<(HidTransport, String)> = None;
             for (job, answer) in inbox {
-                let reply = run(&mut keyboard, job, &shared);
+                let reply = run(&mut keyboard, job, &shared, &taken);
                 let _ = answer.send(reply);
             }
         });
-        Worker { jobs, progress }
+        Worker { jobs, progress, read }
     }
 
     pub fn request(&self, job: Job) -> impl Future<Output = Reply> + use<> {
@@ -68,7 +71,7 @@ impl Worker {
     }
 }
 
-fn run(keyboard: &mut Option<(HidTransport, String)>, job: Job, progress: &AtomicU32) -> Reply {
+fn run(keyboard: &mut Option<(HidTransport, String)>, job: Job, progress: &AtomicU32, read: &AtomicU32) -> Reply {
     if let Job::Probe = job {
         return Reply::Status(probe(keyboard));
     }
@@ -81,8 +84,9 @@ fn run(keyboard: &mut Option<(HidTransport, String)>, job: Job, progress: &Atomi
     let reply = match job {
         Job::Probe => unreachable!(),
         Job::ReadAll => {
-            let main = ops::read_layer(t, LayerId::Main);
-            let fn_ = if main == Err(DeviceError::Disconnected) { Err(DeviceError::Disconnected) } else { ops::read_layer(t, LayerId::Fn) };
+            read.store(1, Ordering::Relaxed);
+            let main = ops::read_layer_counting(t, LayerId::Main, read);
+            let fn_ = if main == Err(DeviceError::Disconnected) { Err(DeviceError::Disconnected) } else { ops::read_layer_counting(t, LayerId::Fn, read) };
             Reply::Layers { main, fn_ }
         }
         Job::WriteLayer(id, layer) => Reply::Done(ops::write_layer(t, id, &layer)),

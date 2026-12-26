@@ -4,6 +4,8 @@
 mod board;
 mod color;
 mod desk;
+mod film;
+mod intro;
 mod screen;
 mod keys;
 mod lighting;
@@ -25,6 +27,8 @@ use crate::worker::{Conn, Job, Reply, Worker};
 use crate::proto::lighting::Lighting;
 use board::{Blank, Board, Glow, Side};
 use desk::{Desk, Sheet};
+use film::Shot;
+use intro::Intro;
 use motion::{Over, appear, arriving, ease, popup, settling, turn, wrap};
 use style::*;
 use toast::{Kind, Toasts};
@@ -60,6 +64,7 @@ pub enum Message {
     ResetDone(Result<(), DeviceError>),
     SetLighting(crate::proto::lighting::Lighting),
     LightDone(Result<(), DeviceError>),
+    SkipIntro,
     /// Animation tick for the lighting preview.
     Frame(Instant),
     MacroAdd,
@@ -187,6 +192,8 @@ struct App {
     last_changes: usize,
     /// The first look for the keyboard is done.
     looked: bool,
+    /// The loading screen.
+    intro: Intro,
     search: String,
     category: Category,
     dialog: Option<Dialog>,
@@ -323,6 +330,7 @@ impl App {
             rows: Default::default(),
             last_changes: 0,
             looked: false,
+            intro: if *motion::STILL { Intro::over() } else { Intro::default() },
             search: String::new(),
             category: Category::LettersNumbers,
             dialog: None,
@@ -366,7 +374,12 @@ impl App {
         } else if !self.toasts.is_empty() {
             subs.push(iced::time::every(Duration::from_millis(100)).map(Message::Frame));
         }
-        if self.dialog.is_some() || self.naming.is_some() || self.setups_open {
+        if !self.intro.done() {
+            subs.push(iced::event::listen_with(|e, _, _| match e {
+                iced::Event::Keyboard(Key::KeyPressed { .. }) | iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_)) => Some(Message::SkipIntro),
+                _ => None,
+            }));
+        } else if self.dialog.is_some() || self.naming.is_some() || self.setups_open {
             subs.push(iced::event::listen_with(|e, _, _| match e {
                 iced::Event::Keyboard(Key::KeyPressed { key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape), .. }) => Some(Message::Cancel),
                 _ => None,
@@ -409,6 +422,25 @@ impl App {
         self.thumbs[which as usize].interpolate_with(|at| at, self.now)
     }
 
+    /// Goes on with the loading screen, never past what has really been read.
+    fn play(&mut self, now: Instant) {
+        if self.intro.done() {
+            return;
+        }
+        let known = self.connected() && !self.reading;
+        let read = if known { 1.0 } else { self.steps() as f32 / intro::STEPS as f32 };
+        self.intro.step(now, read, known, !self.looked || self.connected());
+        // Without a graphics card there's nothing to see, so nothing to wait for.
+        if self.intro.time > 0.5 && !film::LIVE.load(std::sync::atomic::Ordering::Relaxed) {
+            self.intro = Intro::over();
+        }
+    }
+
+    /// How much has been read of the keyboard, of `intro::STEPS`.
+    fn steps(&self) -> usize {
+        if self.connected() { self.worker.read.load(std::sync::atomic::Ordering::Relaxed) as usize } else { 0 }
+    }
+
     /// The preview or the picture is playing.
     fn ticking(&self) -> bool {
         match self.page {
@@ -421,7 +453,8 @@ impl App {
     /// Something is on its way to its place: the window needs every frame.
     fn moving(&self) -> bool {
         let now = self.now;
-        self.toasts.moving(now)
+        !self.intro.done()
+            || self.toasts.moving(now)
             || self.thumbs.iter().any(|t| t.is_animating(now))
             || self.dialog_over.moving(now)
             || self.adder_over.moving(now)
@@ -603,6 +636,9 @@ impl App {
                 let fresh = !self.connected() && matches!(conn, Conn::Connected { .. });
                 self.conn = conn;
                 if fresh {
+                    if self.intro.cut_short() {
+                        self.intro = Intro::default();
+                    }
                     self.reading = true;
                     return self.ask(Job::ReadAll);
                 }
@@ -1206,7 +1242,9 @@ impl App {
                     return self.write_lighting(next);
                 }
             }
+            Message::SkipIntro => self.intro.skip = true,
             Message::Frame(now) => {
+                self.play(now);
                 self.t = now.saturating_duration_since(self.started).as_secs_f32();
                 self.toasts.tick(self.now);
             }
@@ -1271,7 +1309,31 @@ impl App {
             }
         };
         // Always the same layers, so a message or a question never resets the page under it.
-        stack![base, outside, top, self.toasts.view(self.now), dialog].into()
+        let film: Element<Message> = if self.intro.done() { space().into() } else { self.film() };
+        stack![base, outside, top, self.toasts.view(self.now), dialog, film].into()
+    }
+
+    /// The loading screen, with what's being read right now and a small cap for each packet of it.
+    fn film(&self) -> Element<'_, Message> {
+        let a = self.intro.words();
+        let read = (self.intro.read * intro::STEPS as f32) as usize;
+        let words = match read {
+            0 => "Finding your keyboard",
+            1..=9 => "Reading the main layer",
+            _ => "Reading the Fn layer",
+        };
+        let faded = |c: iced::Color, by: f32| iced::Color { a: by * a, ..c };
+        let ticks = row((0..intro::STEPS).map(|i| {
+            let (top, foot) = if i < read { (faded(CAP, 1.0), faded(color::dim(CAP, 0.62), 1.0)) } else { (faded(SEG_ON, 0.6), iced::Color::TRANSPARENT) };
+            container(space()).width(12).height(9).style(move |_| container::Style { shadow: iced::Shadow { color: foot, offset: Vector::new(0.0, FOOT), blur_radius: 0.0 }, ..pill(top, 2.5) }).into()
+        }))
+        .spacing(4);
+        let text = column![t(words, 16).font(MEDIUM).color(faded(TEXT, 1.0)), ticks].spacing(12).align_x(Alignment::Center);
+        let words = container(text).center_x(Fill).align_bottom(Fill).padding(iced::Padding { bottom: 36.0, ..iced::Padding::ZERO });
+        let shot = Shot { intro: self.intro, light: self.state.lighting[self.state.effect as usize] };
+        let picture = stack![shader(shot).width(Fill).height(Fill), words];
+        // Once the page is fading in, it can be used.
+        if self.intro.ready() { picture.into() } else { opaque(picture) }
     }
 
     /// The saved-setups list with Save as… and Delete, or the name field while saving.
@@ -1516,7 +1578,24 @@ mod tests {
         app.conn = Conn::Connected { version: "V101".into() };
         app.keyboard = [Some(Layer::defaults()), Some(Layer::defaults())];
         app.edit = app.keyboard.clone();
+        app.intro = Intro::over(); // it has been open for a while
         app
+    }
+
+    #[test]
+    fn the_film_waits_for_a_first_keyboard_but_not_for_a_replug() {
+        let mut app = test_app("film-again");
+        let here = || Message::Reply(Reply::Status(Conn::Connected { version: "V101".into() }));
+        app.conn = Conn::Missing;
+        let _ = app.update(here());
+        assert!(app.intro.done(), "a replug goes on where it was");
+
+        (app.conn, app.intro) = (Conn::Missing, Intro::default());
+        let start = Instant::now();
+        (0..30).for_each(|n| app.intro.step(start + Duration::from_millis(16 * n), 0.0, false, false));
+        assert!(app.intro.done(), "nothing to read, nothing to show");
+        let _ = app.update(here());
+        assert!(!app.intro.done() && app.moving());
     }
 
     #[test]
