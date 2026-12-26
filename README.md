@@ -43,6 +43,7 @@ To add it to your app menu (`~/.local/bin` must be on your `PATH`):
 ```sh
 install -Dm755 target/release/nd75 ~/.local/bin/nd75
 install -Dm644 assets/nd75.desktop ~/.local/share/applications/nd75.desktop
+mkdir -p ~/.local/share/icons && cp -r assets/icons/hicolor ~/.local/share/icons/
 ```
 
 ## Good to know

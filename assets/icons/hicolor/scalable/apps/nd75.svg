@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 256 256">
+  <defs><linearGradient id="face" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3C3C3F"/><stop offset="1" stop-color="#262628"/></linearGradient></defs>
+  <!-- A black keycap: its foot, its lit edge and its face. -->
+  <rect x="10" y="10" width="236" height="236" rx="52" fill="#0C0C0D"/>
+  <rect x="10" y="10" width="236" height="222" rx="52" fill="#5A5A5E"/>
+  <rect x="13" y="13.5" width="230" height="218.5" rx="49" fill="url(#face)"/>
+  <!-- N and D share a stem, 7 and 5 share a bar. -->
+  <path transform="translate(34 32)" fill="#ECEBE7" stroke="#ECEBE7" stroke-width="5" stroke-linejoin="round" fill-rule="evenodd" d="M2 82V2H31L80 58V2H134Q186 2 186 42Q186 82 134 82H73L24 26V82ZM102 22V62H132Q164 62 164 42Q164 22 132 22Z"/>
+  <path transform="translate(34 128)" fill="#8DBDEB" stroke="#8DBDEB" stroke-width="5" stroke-linejoin="round" fill-rule="evenodd" d="M2 2H186V19H117V32H156Q186 32 186 57Q186 82 156 82H95V65H154Q165 65 165 57Q165 49 154 49H95V19H91.5L46 82H20L65.5 19H2Z"/>
+</svg>
