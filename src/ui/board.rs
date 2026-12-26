@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use iced::widget::canvas::{self, Frame, Path, Stroke, gradient::Linear};
+use iced::alignment::Vertical;
 use iced::{Animation, Color, Event, Point, Rectangle, Renderer, Size, Theme, keyboard, mouse, window};
 
 use super::Message;
@@ -14,9 +15,21 @@ use crate::proto::codes::label;
 use crate::proto::lighting::{EFFECTS, Lighting, OFF};
 use crate::proto::{Action, KEYS, Layer, LayerId, PhysKey};
 
-/// Plate size in key units, and the case border around it.
+/// The keys' field in key units, and the case border around it.
 const PLATE: Size = Size::new(16.0, 6.25);
-const RIM: f32 = 0.32;
+const RIM: f32 = 0.42;
+/// The openings in the case, in key units: the groups of keys, each let into the metal on its own.
+pub const WELLS: [Rectangle; 6] = [well(0.0, 0.0, 1.0, 1.0), well(1.3, 0.0, 4.0, 1.0), well(5.55, 0.0, 4.0, 1.0), well(9.8, 0.0, 4.0, 1.0), well(14.0, 0.0, 2.0, 1.0), well(0.0, 1.25, 16.0, 5.0)];
+/// The metal left standing in the big opening: around the little screen, and between Ctrl and the arrows.
+pub const ISLES: [Rectangle; 2] = [well(15.0, 3.25, 1.0, 2.0), well(12.25, 5.25, 0.75, 1.0)];
+/// The little screen's glass.
+pub const GLASS: Rectangle = well(15.13, 3.41, 0.74, 1.68);
+/// How far an opening reaches past its keys.
+const SLACK: f32 = 0.06;
+
+const fn well(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
+    Rectangle { x, y, width, height }
+}
 
 /// The case border in whole pixels, so every cap's edge falls on one.
 fn rim(u: f32) -> f32 {
@@ -82,7 +95,7 @@ impl Default for Feel {
 }
 
 /// Black caps on the Jet Black ND75: everything but letters, numbers, punctuation, space, F1–F4 and F9–F12.
-fn dark(k: &PhysKey) -> bool {
+pub fn dark(k: &PhysKey) -> bool {
     !matches!(k.default, Action::Key { mods: 0, usage: 0x04..=0x27 | 0x2C..=0x38 | 0x3A..=0x3D | 0x42..=0x45 })
 }
 
@@ -90,20 +103,47 @@ fn cap_rect(k: &PhysKey, u: f32) -> Rectangle {
     Rectangle::new(Point::new(rim(u) + (k.x * u).round() + 2.0, rim(u) + (k.y * u).round() + 2.0), Size::new((k.w * u).round() - 4.0, u - 4.0))
 }
 
-/// The black case, its lit edge and the little screen.
+/// A part of the case in whole pixels, `grow` bigger on every side.
+fn part(r: Rectangle, u: f32, grow: f32) -> Rectangle {
+    let at = |v: f32| rim(u) + (v * u).round();
+    Rectangle::new(Point::new(at(r.x) - grow, at(r.y) - grow), Size::new((r.width * u).round() + 2.0 * grow, (r.height * u).round() + 2.0 * grow))
+}
+
+fn rounded(r: Rectangle, radius: f32) -> Path {
+    Path::rounded_rectangle(r.position(), r.size(), radius.into())
+}
+
+/// A hairline just inside `r`, so it fills one row of pixels.
+fn hairline(f: &mut Frame, r: Rectangle, radius: f32, color: Color) {
+    f.stroke(&rounded(r.shrink(0.5), radius - 0.5), Stroke::default().with_color(color).with_width(1.0));
+}
+
+fn light(alpha: f32) -> Color {
+    Color { a: alpha, ..CAP }
+}
+
+/// The black case with its openings, and the little screen.
 fn draw_case(f: &mut Frame, u: f32) {
-    let case = size_for(u);
-    let shell = Path::rounded_rectangle(Point::new(0.5, 0.5), Size::new(case.width - 1.0, case.height - 1.0), (RIM * u).into());
-    f.fill(&shell, Linear::new(Point::ORIGIN, Point::new(0.0, case.height)).add_stop(0.0, shade(CASE, 0.025)).add_stop(1.0, shade(CASE, -0.01)));
-    // The well the switches sit in.
-    let edge = rim(u) - (0.11 * u).round();
-    let plate = Path::rounded_rectangle(Point::new(edge, edge), Size::new(case.width - 2.0 * edge, case.height - 2.0 * edge), (0.14 * u).into());
-    f.fill(&plate, shade(CASE, -0.06));
-    // The anodised edge catches a little light, so the black case still reads on the dark window.
-    f.stroke(&shell, Stroke::default().with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.10)).with_width(1.0));
-    let screen = Path::rounded_rectangle(Point::new(rim(u) + (15.0 * u).round() + 2.5, rim(u) + (3.5 * u).round() + 0.5), Size::new(u - 5.0, (1.5 * u).round() - 1.0), (0.08 * u).into());
-    f.fill(&screen, BEZEL);
-    f.stroke(&screen, Stroke::default().with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.06)).with_width(1.0));
+    let case = Rectangle::with_size(size_for(u));
+    let down = |r: Rectangle| Linear::new(Point::new(0.0, r.y), Point::new(0.0, r.y + r.height));
+    f.fill(&rounded(case, 0.34 * u), down(case).add_stop(0.0, shade(CASE, 0.035)).add_stop(0.5, CASE).add_stop(1.0, shade(CASE, -0.025)));
+    // The edge catches the light from above, and the chamfer inside it a little less.
+    hairline(f, case, 0.34 * u, light(0.13));
+    hairline(f, case.shrink((0.07 * u).round()), 0.28 * u, light(0.035));
+    let slack = (SLACK * u).round();
+    for r in WELLS {
+        let r = part(r, u, slack);
+        f.fill(&rounded(r, 0.1 * u), WELL);
+        // The lower lip of an opening shines where the light falls on it.
+        f.fill_rectangle(Point::new(r.x + 0.1 * u, r.y + r.height), Size::new(r.width - 0.2 * u, 1.0), light(0.08));
+    }
+    for r in ISLES {
+        let r = part(r, u, -2.0);
+        f.fill(&rounded(r, 0.08 * u), down(r).add_stop(0.0, shade(CASE, 0.02)).add_stop(1.0, shade(CASE, -0.02)));
+        hairline(f, r, 0.08 * u, light(0.06));
+    }
+    let glass = part(GLASS, u, 0.0);
+    f.fill(&rounded(glass, 0.06 * u), Linear::new(glass.position(), Point::new(glass.x + glass.width, glass.y + glass.height)).add_stop(0.0, shade(BEZEL, 0.07)).add_stop(0.55, BEZEL).add_stop(1.0, BEZEL));
 }
 
 /// The light a switch throws on the plate around its cap: it fades with distance, and neighbours add up.
@@ -118,6 +158,15 @@ fn draw_glow(f: &mut Frame, r: Rectangle, u: f32, light: Color, strength: f32) {
 /// Corner radius of a cap, in key units.
 const CORNER: f32 = 0.09;
 
+/// How far a cap's top stands in from its foot, in key units: at the sides, the far edge and the near one.
+pub const DISH: [f32; 3] = [0.1, 0.05, 0.15];
+
+/// The top of a cap.
+fn face_of(r: Rectangle, u: f32) -> Rectangle {
+    let [side, far, near] = DISH.map(|v| (v * u).round());
+    Rectangle::new(Point::new(r.x + side, r.y + far), Size::new(r.width - 2.0 * side, r.height - far - near))
+}
+
 /// One keycap from above: sides falling away to the bottom edge, and a shallow dished top.
 /// `side` and `top` are the colours of those two parts, so light can catch them differently.
 fn draw_cap(f: &mut Frame, r: Rectangle, u: f32, side: Color, top: Color) {
@@ -125,24 +174,99 @@ fn draw_cap(f: &mut Frame, r: Rectangle, u: f32, side: Color, top: Color) {
     f.fill(&Path::rounded_rectangle(Point::new(r.x, r.y + 1.0), r.size(), corner), Color::from_rgba(0.0, 0.0, 0.0, 0.35));
     let down = |from: f32, to: f32| Linear::new(Point::new(0.0, from), Point::new(0.0, to));
     f.fill(&Path::rounded_rectangle(r.position(), r.size(), corner), down(r.y, r.y + r.height).add_stop(0.0, dim(side, 0.93)).add_stop(1.0, dim(side, 0.78)));
-    let (side, top_edge, foot) = ((0.085 * u).round(), (0.045 * u).round(), (0.145 * u).round());
-    let face = Rectangle::new(Point::new(r.x + side, r.y + top_edge), Size::new(r.width - 2.0 * side, r.height - top_edge - foot));
+    let face = face_of(r, u);
     f.fill(&Path::rounded_rectangle(face.position(), face.size(), (0.075 * u).into()), down(face.y, face.y + face.height).add_stop(0.0, shade(top, -0.02)).add_stop(1.0, shade(top, 0.012)));
     // Along the inside of the edge, so the line fills one row of pixels.
     let edge = Path::rounded_rectangle(Point::new(face.x + 0.5, face.y + 0.5), Size::new(face.width - 1.0, face.height - 1.0), (0.075 * u - 0.5).into());
     f.stroke(&edge, Stroke::default().with_color(Color { a: 0.55, ..shade(top, 0.06) }).with_width(1.0));
 }
 
-/// A legend in the cap's top left corner.
-fn draw_legend(f: &mut Frame, r: Rectangle, u: f32, content: String, color: Color) {
+/// The symbol printed before a key's word, or instead of one.
+fn draw_mark(f: &mut Frame, id: &str, r: Rectangle, u: f32, color: Color) -> f32 {
+    let line = Stroke::default().with_color(color).with_width((0.045 * u).max(1.0)).with_line_cap(canvas::LineCap::Round).with_line_join(canvas::LineJoin::Round);
+    let face = face_of(r, u);
+    let (x, y) = (face.x + 0.1 * u, face.center_y());
+    let at = |dx: f32, dy: f32| Point::new(x + dx * u, y + dy * u);
+    let mut draw = |points: &[(f32, f32)], close: bool| {
+        let path = Path::new(|p| {
+            p.move_to(at(points[0].0, points[0].1));
+            points[1..].iter().for_each(|q| p.line_to(at(q.0, q.1)));
+            if close {
+                p.close();
+            }
+        });
+        f.stroke(&path, line);
+    };
+    match id {
+        "backspace" => {
+            draw(&[(0.2, 0.0), (0.0, 0.0)], false);
+            draw(&[(0.07, -0.07), (0.0, 0.0), (0.07, 0.07)], false);
+            0.31
+        }
+        "enter" => {
+            draw(&[(0.27, -0.11), (0.27, 0.03), (0.0, 0.03)], false);
+            draw(&[(0.08, -0.05), (0.0, 0.03), (0.08, 0.11)], false);
+            0.38
+        }
+        "lshift" | "rshift" => {
+            draw(&[(0.13, -0.17), (0.27, -0.02), (0.19, -0.02), (0.19, 0.15), (0.07, 0.15), (0.07, -0.02), (0.0, -0.02)], true);
+            0.38
+        }
+        "tab" => {
+            for (y, from, to, stop) in [(-0.28, 0.26, 0.05, 0.0), (0.28, 0.0, 0.21, 0.26)] {
+                let back = 0.06 * f32::signum(from - to);
+                draw(&[(from, y), (to, y)], false);
+                draw(&[(to + back, y - 0.06), (to, y), (to + back, y + 0.06)], false);
+                draw(&[(stop, y - 0.07), (stop, y + 0.07)], false);
+            }
+            0.0
+        }
+        "left" | "right" | "up" | "down" => {
+            // Big and in the middle, pointing where the key goes.
+            let (c, a) = (face.center(), 0.15 * u);
+            let (dx, dy) = match id {
+                "left" => (-a, 0.0),
+                "right" => (a, 0.0),
+                "up" => (0.0, -a),
+                _ => (0.0, a),
+            };
+            let tip = Point::new(c.x + dx, c.y + dy);
+            let wing = |side: f32| Point::new(tip.x - 0.5 * dx - 0.5 * dy * side, tip.y - 0.5 * dy - 0.5 * dx * side);
+            f.stroke(&Path::line(Point::new(c.x - dx, c.y - dy), tip), line);
+            f.stroke(&Path::new(|p| { p.move_to(wing(1.0)); p.line_to(tip); p.line_to(wing(-1.0)); }), line);
+            0.0
+        }
+        _ => 0.0,
+    }
+}
+
+/// What's on a cap, where the real caps have it: letters big in the corner, words small and halfway down.
+fn draw_legend(f: &mut Frame, r: Rectangle, u: f32, k: &PhysKey, content: &str, printed: bool, color: Color) {
+    if content.is_empty() {
+        return;
+    }
+    let face = face_of(r, u);
+    // The symbols belong to what's printed; a key that does something else says it in words.
+    let past = if printed && content == k.legend { draw_mark(f, k.id, r, u, color) } else { 0.0 };
+    if printed && content.chars().next().is_some_and(|c| ('\u{2190}'..='\u{2193}').contains(&c)) {
+        return;
+    }
+    let short = content.lines().all(|l| l.chars().count() == 1);
+    let (size, line, font) = match (short, content.contains('\n')) {
+        (true, false) => (0.36, 1.1, SEMIBOLD),
+        (true, true) => (0.25, 1.28, SEMIBOLD),
+        (false, _) => (0.235, 1.05, CAP_FONT),
+    };
+    let (x, y, align) = if short { (0.1 * u, face.y + 0.03 * u, Vertical::Top) } else { ((0.08 + past) * u, face.center_y(), Vertical::Center) };
     f.fill_text(canvas::Text {
-        content,
-        position: Point::new(r.x + (0.17 * u).round(), r.y + (0.12 * u).round()),
-        max_width: r.width - 0.2 * u,
+        content: content.to_string(),
+        position: Point::new((face.x + x).round(), y.round()),
+        max_width: face.width - x,
         color,
-        size: (0.25 * u).round().into(),
-        line_height: iced::widget::text::LineHeight::Relative(1.1),
-        font: CAP_FONT,
+        size: (size * u).round().into(),
+        line_height: iced::widget::text::LineHeight::Relative(line),
+        font,
+        align_y: align,
         ..Default::default()
     });
 }
@@ -225,7 +349,7 @@ impl canvas::Program<Message> for Board<'_> {
             // A cap comes up a little to meet the pointer, and goes down under a click.
             let r = Rectangle { y: still.y - hover * (1.0 - down) + down, ..still };
             let plastic = if dark(k) { shade(MOD, 0.045 * hover) } else { shade(CAP, 0.025 * hover) };
-            let cap = mix(PANEL, plastic, wake);
+            let cap = mix(BLANK, plastic, wake);
             draw_cap(&mut f, r, u, cap, cap);
 
             let ink = |new: bool| match (new, dark(k)) {
@@ -238,10 +362,10 @@ impl canvas::Program<Message> for Board<'_> {
             // Only the legends that differ between the layers fade over; the rest hold still.
             match self.leaving.map(|(side, left)| (self.legend_on(side, k), left)).filter(|(was, _)| *was != (now.clone(), new)) {
                 Some(((was, was_new), left)) => {
-                    draw_legend(&mut f, r, u, was, Color { a: left * wake, ..ink(was_new) });
-                    draw_legend(&mut f, r, u, now, Color { a: (1.0 - left) * wake, ..ink(new) });
+                    draw_legend(&mut f, r, u, k, &was, !was_new, Color { a: left * wake, ..ink(was_new) });
+                    draw_legend(&mut f, r, u, k, &now, !new, Color { a: (1.0 - left) * wake, ..ink(new) });
                 }
-                None => draw_legend(&mut f, r, u, now, Color { a: wake, ..ink(new) }),
+                None => draw_legend(&mut f, r, u, k, &now, !new, Color { a: wake, ..ink(new) }),
             }
             let changed = at(&key.changed);
             if changed > 0.0 {
@@ -272,7 +396,7 @@ impl canvas::Program<Message> for Blank {
         draw_case(&mut f, u);
         for k in KEYS.iter().filter(|k| !k.iso) {
             let r = cap_rect(k, u);
-            f.fill(&Path::rounded_rectangle(r.position(), r.size(), (CORNER * u).into()), PANEL);
+            f.fill(&rounded(r, CORNER * u), BLANK);
         }
         vec![f.into_geometry()]
     }
@@ -308,7 +432,7 @@ fn hue(h: f32) -> Color {
 }
 
 /// The colour and strength (0..1) of the light under key `i` at time `t`.
-fn light_at(l: &Lighting, i: usize, k: &PhysKey, t: f32) -> (Color, f32) {
+pub fn light_at(l: &Lighting, i: usize, k: &PhysKey, t: f32) -> (Color, f32) {
     let level = l.brightness as f32 / 5.0;
     if l.effect == OFF || level == 0.0 {
         return (Color::BLACK, 0.0);
@@ -367,7 +491,7 @@ impl canvas::Program<Message> for Glow {
             let (cap, ink) = if dark(k) { (MOD, MOD_INK) } else { (CAP, INK) };
             // The caps are solid plastic: their sides catch the light, their tops hardly do.
             draw_cap(&mut f, r, u, mix(cap, light, 0.38 * s), mix(cap, light, 0.05 * s));
-            draw_legend(&mut f, r, u, k.legend.to_string(), ink);
+            draw_legend(&mut f, r, u, k, k.legend, true, ink);
         }
         vec![f.into_geometry()]
     }

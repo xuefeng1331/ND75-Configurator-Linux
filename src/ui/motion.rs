@@ -13,10 +13,12 @@ use iced::advanced::widget::operation::{Focusable, Scrollable, scrollable::Absol
 use iced::advanced::widget::{Id, Operation, Tree, tree};
 use iced::advanced::{Clipboard, Layout, Renderer as _, Shell, Widget, layout, overlay, renderer};
 use iced::animation::{Easing, Float};
-use iced::widget::container;
+use iced::widget::{container, shader};
 use iced::{Animation, Color, Element, Event, Length, Rectangle, Renderer, Size, Theme, Transformation, Vector, mouse, touch, window};
 
 use super::Message;
+use super::desk::{Desk, Sheet};
+use super::style::FOOT;
 
 /// Feedback under the pointer.
 const FAST: u64 = 100;
@@ -29,8 +31,6 @@ const SHOW: u64 = 300;
 const FRAME: Duration = Duration::from_millis(16);
 /// How far a page or a popup travels as it arrives.
 const TRAVEL: f32 = 8.0;
-/// How small a button gets under a click.
-const SQUEEZE: f32 = 0.02;
 
 /// The desktop's own "no animations" setting: with it, everything changes at once.
 pub static STILL: LazyLock<bool> = LazyLock::new(|| {
@@ -91,6 +91,25 @@ impl<T: Clone> Over<T> {
     }
 }
 
+/// What something fades in over.
+#[derive(Clone, Copy)]
+pub enum Ground {
+    Flat(Color),
+    Desk(Desk),
+}
+
+impl From<Color> for Ground {
+    fn from(c: Color) -> Ground {
+        Ground::Flat(c)
+    }
+}
+
+impl From<Desk> for Ground {
+    fn from(d: Desk) -> Ground {
+        Ground::Desk(d)
+    }
+}
+
 /// A key for `Eased::shows`.
 pub fn key(of: impl Hash) -> u64 {
     let mut h = DefaultHasher::new();
@@ -99,7 +118,7 @@ pub fn key(of: impl Hash) -> u64 {
 }
 
 /// Something that fades in when it first shows, and again when it becomes something else.
-pub fn appear<'a>(what: impl Hash, content: impl Into<Element<'a, Message>>, ground: Color) -> Eased<'a> {
+pub fn appear<'a>(what: impl Hash, content: impl Into<Element<'a, Message>>, ground: impl Into<Ground>) -> Eased<'a> {
     wrap(content).shows(key(what), 0, ground)
 }
 
@@ -281,16 +300,16 @@ pub struct Eased<'a> {
     live: bool,
     /// Only this much of the right edge counts as being under the pointer.
     lane: Option<f32>,
-    squeeze: bool,
+    sinks: bool,
     typed: bool,
     glides: bool,
     wheel: Option<Wheel>,
-    shows: Option<(u64, i32, Color)>,
+    shows: Option<(u64, i32, Ground)>,
     shift: Vector,
     scale: f32,
     /// The height that stays put while it scales: 0 top, 1 bottom.
     origin: f32,
-    veil: Option<(Color, f32)>,
+    veil: Option<(Ground, f32)>,
     inert: bool,
     lifted: bool,
 }
@@ -308,7 +327,7 @@ pub fn ease_with<'a>(feel: Feel, make: impl FnOnce(Feel) -> Element<'a, Message>
         on: false,
         live: true,
         lane: None,
-        squeeze: false,
+        sinks: false,
         typed: false,
         glides: false,
         wheel: None,
@@ -339,9 +358,9 @@ impl<'a> Eased<'a> {
         Eased { lane: Some(width), ..self }
     }
 
-    /// Gives a little under a click.
-    pub fn squeeze(self) -> Self {
-        Eased { squeeze: true, ..self }
+    /// Goes down under a click, like a key.
+    pub fn sinks(self) -> Self {
+        Eased { sinks: true, ..self }
     }
 
     /// Follows whether something in it is being typed in.
@@ -361,8 +380,8 @@ impl<'a> Eased<'a> {
 
     /// Fades in over `ground` when it first shows and whenever `key` changes; if `place` changed
     /// too, it comes from that side.
-    pub fn shows(self, key: u64, place: i32, ground: Color) -> Self {
-        Eased { shows: Some((key, place, ground)), ..self }
+    pub fn shows(self, key: u64, place: i32, ground: impl Into<Ground>) -> Self {
+        Eased { shows: Some((key, place, ground.into())), ..self }
     }
 
     /// Drawn moved and scaled.
@@ -372,7 +391,7 @@ impl<'a> Eased<'a> {
 
     /// Covered by `ground`: 0 shows it, 1 hides it.
     fn veil(self, ground: Color, hidden: f32) -> Self {
-        Eased { veil: Some((ground, hidden)), ..self }
+        Eased { veil: Some((ground.into(), hidden)), ..self }
     }
 
     /// Drawn over its neighbours, later ones too.
@@ -534,8 +553,9 @@ impl Widget<Message, Theme, Renderer> for Eased<'_> {
         }
         let b = layout.bounds();
         let cursor = if self.inert { mouse::Cursor::Unavailable } else { cursor };
-        let scale = self.scale * if self.squeeze { 1.0 - SQUEEZE * look.press } else { 1.0 };
-        let shift = self.shift + Vector::new(0.0, s.away() + s.from * s.hidden());
+        let scale = self.scale;
+        let sunk = if self.sinks { FOOT * look.press } else { 0.0 };
+        let shift = self.shift + Vector::new(0.0, s.away() + s.from * s.hidden() + sunk);
         let paint = |r: &mut Renderer| self.content.as_widget().draw(&tree.children[0], r, theme, style, layout, cursor, viewport);
         if self.lifted {
             return renderer.with_layer(*viewport, |r| r.with_translation(shift, paint));
@@ -549,7 +569,14 @@ impl Widget<Message, Theme, Renderer> for Eased<'_> {
         }
         // The veil stays put, so it never reaches over what lies beside it.
         if let Some((ground, hidden)) = veil {
-            renderer.with_layer(b, |r| r.fill_quad(renderer::Quad { bounds: b, ..Default::default() }, Color { a: hidden, ..ground }));
+            renderer.with_layer(b, |r| match ground {
+                Ground::Flat(c) => r.fill_quad(renderer::Quad { bounds: b, ..Default::default() }, Color { a: hidden, ..c }),
+                Ground::Desk(desk) => {
+                    let sheet: Element<Message> = shader(Sheet { desk, alpha: hidden }).width(Length::Fill).height(Length::Fill).into();
+                    let place = layout::Node::new(b.size()).move_to(b.position());
+                    sheet.as_widget().draw(&Tree::new(&sheet), r, theme, style, Layout::new(&place), cursor, viewport);
+                }
+            });
         }
     }
 

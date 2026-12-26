@@ -1,5 +1,5 @@
 //! The ND75's 81 physical keys: where they are drawn (in key units) and which keymap slot each one uses.
-//! Generated once from the website's key tables (`reference/key-tables.json`) and the mockup's measured positions.
+//! Generated once from the website's key tables (`reference/key-tables.json`); places and sizes follow photos of the board.
 
 use super::keymap::Action;
 
@@ -43,8 +43,8 @@ pub static KEYS: [PhysKey; 81] = [
     PhysKey { id: "f10", legend: "F10", fn_legend: "F10", x: 10.8_f32, y: 0_f32, w: 1_f32, page: 0, slot: 11, default: Action::Key { mods: 0, usage: 0x43 }, iso: false },
     PhysKey { id: "f11", legend: "F11", fn_legend: "F11", x: 11.8_f32, y: 0_f32, w: 1_f32, page: 0, slot: 12, default: Action::Key { mods: 0, usage: 0x44 }, iso: false },
     PhysKey { id: "f12", legend: "F12", fn_legend: "F12", x: 12.8_f32, y: 0_f32, w: 1_f32, page: 0, slot: 13, default: Action::Key { mods: 0, usage: 0x45 }, iso: false },
-    PhysKey { id: "delete", legend: "Del", fn_legend: "Del", x: 14_f32, y: 0_f32, w: 1_f32, page: 7, slot: 7, default: Action::Key { mods: 0, usage: 0x4C }, iso: false },
-    PhysKey { id: "insert", legend: "Ins", fn_legend: "Ins", x: 15_f32, y: 0_f32, w: 1_f32, page: 7, slot: 4, default: Action::Key { mods: 0, usage: 0x49 }, iso: false },
+    PhysKey { id: "delete", legend: "Delete", fn_legend: "Delete", x: 14_f32, y: 0_f32, w: 1_f32, page: 7, slot: 7, default: Action::Key { mods: 0, usage: 0x4C }, iso: false },
+    PhysKey { id: "insert", legend: "Insert", fn_legend: "Insert", x: 15_f32, y: 0_f32, w: 1_f32, page: 7, slot: 4, default: Action::Key { mods: 0, usage: 0x49 }, iso: false },
     PhysKey { id: "grave", legend: "~\n`", fn_legend: "~\n`", x: 0_f32, y: 1.25_f32, w: 1_f32, page: 1, slot: 3, default: Action::Key { mods: 0, usage: 0x35 }, iso: false },
     PhysKey { id: "1", legend: "!\n1", fn_legend: "!\n1", x: 1_f32, y: 1.25_f32, w: 1_f32, page: 1, slot: 4, default: Action::Key { mods: 0, usage: 0x1E }, iso: false },
     PhysKey { id: "2", legend: "@\n2", fn_legend: "@\n2", x: 2_f32, y: 1.25_f32, w: 1_f32, page: 1, slot: 5, default: Action::Key { mods: 0, usage: 0x1F }, iso: false },
@@ -75,7 +75,7 @@ pub static KEYS: [PhysKey; 81] = [
     PhysKey { id: "rbracket", legend: "}\n]", fn_legend: "}\n]", x: 12.5_f32, y: 2.25_f32, w: 1_f32, page: 3, slot: 1, default: Action::Key { mods: 0, usage: 0x30 }, iso: false },
     PhysKey { id: "backslash", legend: "|\n\\", fn_legend: "|\n\\", x: 13.5_f32, y: 2.25_f32, w: 1.5_f32, page: 4, slot: 3, default: Action::Key { mods: 0, usage: 0x31 }, iso: false },
     PhysKey { id: "pgdn", legend: "PgDn", fn_legend: "RGB\nColor", x: 15_f32, y: 2.25_f32, w: 1_f32, page: 7, slot: 9, default: Action::Key { mods: 0, usage: 0x4E }, iso: false },
-    PhysKey { id: "caps", legend: "Caps", fn_legend: "Caps", x: 0_f32, y: 3.25_f32, w: 1.75_f32, page: 3, slot: 7, default: Action::Key { mods: 0, usage: 0x39 }, iso: false },
+    PhysKey { id: "caps", legend: "Caps Lock", fn_legend: "Caps Lock", x: 0_f32, y: 3.25_f32, w: 1.75_f32, page: 3, slot: 7, default: Action::Key { mods: 0, usage: 0x39 }, iso: false },
     PhysKey { id: "a", legend: "A", fn_legend: "A", x: 1.75_f32, y: 3.25_f32, w: 1_f32, page: 3, slot: 8, default: Action::Key { mods: 0, usage: 0x04 }, iso: false },
     PhysKey { id: "s", legend: "S", fn_legend: "S", x: 2.75_f32, y: 3.25_f32, w: 1_f32, page: 3, slot: 9, default: Action::Key { mods: 0, usage: 0x16 }, iso: false },
     PhysKey { id: "d", legend: "D", fn_legend: "D", x: 3.75_f32, y: 3.25_f32, w: 1_f32, page: 3, slot: 10, default: Action::Key { mods: 0, usage: 0x07 }, iso: false },
@@ -102,10 +102,10 @@ pub static KEYS: [PhysKey; 81] = [
     PhysKey { id: "slash", legend: "?\n/", fn_legend: "?\n/", x: 11.25_f32, y: 4.25_f32, w: 1_f32, page: 5, slot: 3, default: Action::Key { mods: 0, usage: 0x38 }, iso: false },
     PhysKey { id: "rshift", legend: "Shift", fn_legend: "Shift", x: 12.25_f32, y: 4.25_f32, w: 1.75_f32, page: 5, slot: 4, default: Action::Key { mods: 0x20, usage: 0 }, iso: false },
     PhysKey { id: "up", legend: "↑", fn_legend: "+\nBright", x: 14_f32, y: 4.25_f32, w: 1_f32, page: 6, slot: 5, default: Action::Key { mods: 0, usage: 0x52 }, iso: false },
-    PhysKey { id: "lctrl", legend: "Ctrl", fn_legend: "Ctrl", x: 0_f32, y: 5.25_f32, w: 1.5_f32, page: 5, slot: 11, default: Action::Key { mods: 0x01, usage: 0 }, iso: false },
-    PhysKey { id: "lwin", legend: "Win", fn_legend: "Win", x: 1.5_f32, y: 5.25_f32, w: 1_f32, page: 5, slot: 12, default: Action::Key { mods: 0x08, usage: 0 }, iso: false },
-    PhysKey { id: "lalt", legend: "Alt", fn_legend: "Alt", x: 2.5_f32, y: 5.25_f32, w: 1.5_f32, page: 5, slot: 13, default: Action::Key { mods: 0x04, usage: 0 }, iso: false },
-    PhysKey { id: "space", legend: "", fn_legend: "", x: 4_f32, y: 5.25_f32, w: 5.75_f32, page: 5, slot: 14, default: Action::Key { mods: 0, usage: 0x2C }, iso: false },
+    PhysKey { id: "lctrl", legend: "Ctrl", fn_legend: "Ctrl", x: 0_f32, y: 5.25_f32, w: 1.25_f32, page: 5, slot: 11, default: Action::Key { mods: 0x01, usage: 0 }, iso: false },
+    PhysKey { id: "lwin", legend: "Win", fn_legend: "Win", x: 1.25_f32, y: 5.25_f32, w: 1.25_f32, page: 5, slot: 12, default: Action::Key { mods: 0x08, usage: 0 }, iso: false },
+    PhysKey { id: "lalt", legend: "Alt", fn_legend: "Alt", x: 2.5_f32, y: 5.25_f32, w: 1.25_f32, page: 5, slot: 13, default: Action::Key { mods: 0x04, usage: 0 }, iso: false },
+    PhysKey { id: "space", legend: "", fn_legend: "", x: 3.75_f32, y: 5.25_f32, w: 6_f32, page: 5, slot: 14, default: Action::Key { mods: 0, usage: 0x2C }, iso: false },
     PhysKey { id: "fn", legend: "Fn", fn_legend: "Fn", x: 9.75_f32, y: 5.25_f32, w: 1.25_f32, page: 6, slot: 0, default: Action::Default, iso: false },
     PhysKey { id: "rctrl", legend: "Ctrl", fn_legend: "Ctrl", x: 11_f32, y: 5.25_f32, w: 1.25_f32, page: 6, slot: 2, default: Action::Key { mods: 0x10, usage: 0 }, iso: false },
     PhysKey { id: "left", legend: "←", fn_legend: "+\nSpeed", x: 13_f32, y: 5.25_f32, w: 1_f32, page: 6, slot: 3, default: Action::Key { mods: 0, usage: 0x50 }, iso: false },

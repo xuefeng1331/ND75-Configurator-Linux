@@ -1,7 +1,9 @@
-//! The app window: mockup A (pages on the left, keyboard in the middle, settings on the right).
+//! The app window: the keyboard's own case, with the pages on the left, the keyboard in an opening in the middle
+//! and its settings on the right.
 
 mod board;
 mod color;
+mod desk;
 mod screen;
 mod keys;
 mod lighting;
@@ -12,8 +14,8 @@ mod toast;
 
 use std::time::{Duration, Instant};
 
-use iced::widget::{canvas, center, column, container, mouse_area, opaque, responsive, row, space, stack, text, text_input};
-use iced::{Alignment, Animation, Element, Fill, Size, Subscription, Task, clipboard, window};
+use iced::widget::{canvas, center, column, container, mouse_area, opaque, responsive, row, shader, space, stack, text, text_input};
+use iced::{Alignment, Animation, Element, Fill, Point, Rectangle, Size, Subscription, Task, Vector, clipboard, window};
 
 use crate::device::DeviceError;
 use crate::proto::codes::Category;
@@ -22,6 +24,7 @@ use crate::store::{self, State};
 use crate::worker::{Conn, Job, Reply, Worker};
 use crate::proto::lighting::Lighting;
 use board::{Blank, Board, Glow, Side};
+use desk::{Desk, Sheet};
 use motion::{Over, appear, arriving, ease, popup, settling, turn, wrap};
 use style::*;
 use toast::{Kind, Toasts};
@@ -1239,16 +1242,20 @@ impl App {
             space().into()
         };
 
-        let away = |why, command| appear("away", self.away(why, command), DESK).into();
+        let desk = self.desk();
+        let away = |why, command| container(appear("away", self.away(why, command), desk)).padding(PAD).into();
+        let page = || row![self.center(), self.inspector()].into();
         let middle: Element<Message> = match &self.conn {
-            Conn::Connected { .. } => row![self.center(), vrule(), self.inspector()].into(),
+            Conn::Connected { .. } => page(),
             // Not looked yet: show the page, not a "plug it in" that is gone a moment later.
-            Conn::Missing if !self.looked => row![self.center(), vrule(), self.inspector()].into(),
+            Conn::Missing if !self.looked => page(),
             Conn::Missing => away(DeviceError::NotFound, false),
             Conn::NoPermission => away(DeviceError::NoPermission, true),
         };
-
-        let base = column![container(space()).width(Fill).height(BAR_HEIGHT).style(fill(BAR)), hrule(), row![self.rail(), vrule(), middle].height(Fill), hrule(), self.status()];
+        let page = column![space().height(BAR_HEIGHT), row![self.rail(), middle].height(Fill), self.status()];
+        // The window is one piece of metal with an opening in it.
+        let metal = container(shader(Sheet { desk, alpha: 1.0 }).width(Fill).height(Fill)).style(fill(BAR));
+        let base = stack![metal, page];
         let dialog: Element<Message> = match self.dialog_over.view(self.now) {
             None => space().into(),
             Some((d, open)) => {
@@ -1307,14 +1314,15 @@ impl App {
 
     /// The pages, over a mark that slides to the open one.
     fn rail(&self) -> Element<'_, Message> {
-        const LINK: f32 = 36.0;
+        const LINK: f32 = 34.0;
         const GAP: f32 = 4.0;
-        let link = |page: Page, name: &'static str| act(t(name, 14).font(MEDIUM), tab).wide(Fill).tall(LINK).row().on(self.page == page).press(Message::Page(page));
+        let link = |page: Page, name: &'static str| act(t(name, 14).font(MEDIUM), segment).wide(Fill).tall(LINK).side(8.0).row().on(self.page == page).press(Message::Page(page));
         let links = column![link(Page::Keys, "Keys"), link(Page::Lighting, "Lighting"), link(Page::Macros, "Macros"), link(Page::Screen, "Screen")].spacing(GAP);
-        let mark = container(space()).width(Fill).height(LINK).style(|_| pill(RAISED, 8.0));
+        let mark = container(space()).width(Fill).height(LINK).style(chosen);
         let track = container(mark).padding(iced::Padding { top: (self.thumb(Thumb::Page) * (LINK + GAP)).round(), ..iced::Padding::ZERO });
+        let well = container(stack![links].push_under(track)).padding(iced::Padding { bottom: 4.0 + FOOT, ..iced::Padding::new(4.0) }).style(well);
         // The names line up with the title over them.
-        container(stack![links].push_under(track)).padding([12.0, LEFT - 12.0]).width(168).into()
+        container(well).padding(iced::Padding { left: LEFT - 12.0, right: 12.0, ..iced::Padding::ZERO }).width(RAIL).into()
     }
 
     fn center(&self) -> Element<'_, Message> {
@@ -1330,17 +1338,23 @@ impl App {
             Page::Macros => ("macros", self.macro_at()),
             Page::Screen => ("screen", None),
         };
-        wrap(container(content).width(Fill).height(Fill).padding(24)).shows(motion::key(which), self.page as i32, DESK).into()
+        container(wrap(container(content).width(Fill).height(Fill)).shows(motion::key(which), self.page as i32, self.desk())).padding(PAD).into()
+    }
+
+    fn desk(&self) -> Desk {
+        let away = self.looked && !self.connected();
+        // The keyboard lies there on the first two pages.
+        Desk { wide: away, board: if away { 0.0 } else { (2.0 - self.thumb(Thumb::Page)).clamp(0.0, 1.0) } }
     }
 
     fn keys_center(&self) -> Element<'_, Message> {
         let side = |id: LayerId| Some(Side { layer: self.edit[index(id)].as_ref()?, id, baseline: self.keyboard[index(id)].as_ref()? });
         let Some(now) = side(self.layer) else {
             if self.reading || !self.looked {
-                return self.keys_page(|u| canvas(Blank { u }), "Reading the keyboard…");
+                return self.keys_page(|u| canvas(Blank { u }), Some("Reading the keyboard…"));
             }
             let words = column![t("This layer couldn't be read.", 14).color(MUTED), small("Read again", plain).press(Message::ReadAgain)].spacing(16).align_x(Alignment::Center);
-            return appear("unread", center(words), DESK).into();
+            return center(words).into();
         };
         let names: std::rc::Rc<[String]> = self.state.macros.iter().map(|m| m.name.clone()).collect();
         let selected = &self.selected;
@@ -1349,20 +1363,21 @@ impl App {
         let other = if self.layer == LayerId::Main { LayerId::Fn } else { LayerId::Main };
         let leaving = side(other).map(|s| (s, left)).filter(|_| left > 0.0);
         let wake = self.awake.interpolate(0.0, 1.0, self.now);
-        let hint = if self.layer == LayerId::Fn {
-            "Fn combinations stop working? Press Fn+Win once to put the keyboard back in its normal mode."
-        } else {
-            "Click a key to change what it does. Shift-click to pick several."
-        };
-        self.keys_page(move |u| canvas(Board { side: now, leaving, selected, macro_names: names.clone(), wake, u }), hint)
+        self.keys_page(move |u| canvas(Board { side: now, leaving, selected, macro_names: names.clone(), wake, u }), None)
     }
 
     /// The layer switch, a drawing of the board and a line of help, all in the same places whatever the drawing shows.
-    fn keys_page<'a, P: canvas::Program<Message> + 'a>(&self, board: impl Fn(f32) -> canvas::Canvas<P, Message> + 'a, hint: &'static str) -> Element<'a, Message> {
+    fn keys_page<'a, P: canvas::Program<Message> + 'a>(&self, board: impl Fn(f32) -> canvas::Canvas<P, Message> + 'a, instead: Option<&'static str>) -> Element<'a, Message> {
         let (at, on) = (self.thumb(Thumb::Layer), index(self.layer));
+        // The help fades out and the other layer's fades in, along with the switch.
+        let (help, strong) = match instead {
+            Some(what) => (what, 1.0),
+            None if at < 0.5 => ("Click a key to change what it does. Shift-click to pick several.", 1.0 - 2.0 * at),
+            None => ("Fn combinations stop working? Press Fn+Win once to put the keyboard back in its normal mode.", 2.0 * at - 1.0),
+        };
         board_page(move |u| {
             let layers = segments([("Main layer", Some(Message::Layer(LayerId::Main))), ("Fn layer", Some(Message::Layer(LayerId::Fn)))], on, at, 104.0);
-            (appear("layers", layers, DESK).into(), board(u), appear(hint, prose(hint), DESK).into())
+            (layers, board(u), prose(help).color(iced::Color { a: strong, ..MUTED }).into())
         })
     }
 
@@ -1383,8 +1398,8 @@ impl App {
         let which = (self.page as usize, self.page == Page::Keys && self.selected.is_empty());
         // Where the whole panel scrolls, its scrollbar's lane is the right margin.
         let right = if self.page == Page::Keys { RIGHT } else { 0.0 };
-        let body = container(body).width(Fill).height(Fill).padding(iced::Padding { right, ..iced::Padding::new(16.0) });
-        container(wrap(body).shows(motion::key(which), self.page as i32, BAR)).width(328).height(Fill).style(fill(BAR)).into()
+        let body = container(body).width(Fill).height(Fill).padding(iced::Padding { right, top: 8.0, left: 16.0, bottom: FOOT });
+        container(wrap(body).shows(motion::key(which), self.page as i32, BAR)).width(PANEL_WIDTH).height(Fill).into()
     }
 
     /// Shown instead of the pages while the keyboard can't be used.
@@ -1433,36 +1448,57 @@ impl App {
         .height(BAR_HEIGHT)
         .padding(iced::Padding { left: LEFT, right: RIGHT, ..iced::Padding::ZERO })
         .align_y(Alignment::Center)
-        .style(fill(BAR))
         .into()
     }
 }
 
-/// The line of help under the keyboard.
+/// The page links' column and the panel, left and right of the opening in the case.
+const RAIL: f32 = 140.0;
+const PANEL_WIDTH: f32 = 328.0;
+/// The opening's corner, and the room kept clear inside it.
+const OPENING: f32 = 12.0;
+const PAD: f32 = 20.0;
+/// The line of help under the keyboard, and the gap between it, the keyboard and what's over it.
 const HINT: f32 = 20.0;
+const GAP: f32 = 24.0;
+
+/// The opening in the case, in a window of this size. Without a panel it reaches to the window's edge.
+fn stage(window: Size, wide: bool) -> Rectangle {
+    let right = if wide { 8.0 } else { PANEL_WIDTH };
+    Rectangle { x: RAIL, y: BAR_HEIGHT, width: (window.width - RAIL - right).max(1.0), height: (window.height - 2.0 * BAR_HEIGHT).max(1.0) }
+}
+
+/// Where the keyboard lies in the room of its page, and its key unit: in the middle, on whole pixels.
+fn board_at(room: Size) -> (Point, f32) {
+    let (over, under) = (CONTROL + GAP, GAP + HINT);
+    let u = board::unit_for(Size::new(room.width, room.height - over - under));
+    let size = board::size_for(u);
+    let half = |room: f32, size: f32| ((room - size) / 2.0).max(0.0).floor();
+    (Point::new(half(room.width, size.width), over + half(room.height - over - under, size.height)), u)
+}
+
+/// The same, in the window.
+fn board_in(window: Size) -> (Point, f32) {
+    let stage = stage(window, false).shrink(PAD);
+    let (at, u) = board_at(stage.size());
+    (at + Vector::new(stage.x, stage.y), u)
+}
 
 /// What's over the keyboard, the keyboard, and what's under it: in the same place on every page that draws it.
 /// `parts` is given the key unit that fits.
 fn board_page<'a, P: canvas::Program<Message> + 'a>(parts: impl Fn(f32) -> (Element<'a, Message>, canvas::Canvas<P, Message>, Element<'a, Message>) + 'a) -> Element<'a, Message> {
-    const GAP: f32 = 24.0;
     responsive(move |room| {
-        let rest = CONTROL + HINT + 2.0 * GAP;
-        let u = board::unit_for(Size::new(room.width, room.height - rest));
+        let (at, u) = board_at(room);
         let size = board::size_for(u);
-        // A spare pixel where the room left over is odd, so centring never lands on half of one.
-        let (w, h) = (size.width + (room.width - size.width).rem_euclid(2.0), size.height + (room.height - rest - size.height).rem_euclid(2.0));
         let (over, board, under) = parts(u);
-        center(column![over, board.width(w).height(h), under].width(Fill).spacing(GAP).align_x(Alignment::Center)).into()
+        let board = container(board.width(size.width).height(size.height)).padding(iced::Padding { left: at.x, ..iced::Padding::ZERO });
+        column![container(over).center_x(Fill), board, container(under).center_x(Fill)].spacing(GAP).padding(iced::Padding { top: at.y - GAP - CONTROL, ..iced::Padding::ZERO }).into()
     })
     .into()
 }
 
 fn hrule<'a>() -> Element<'a, Message> {
     container(space()).width(Fill).height(1).style(fill(LINE)).into()
-}
-
-fn vrule<'a>() -> Element<'a, Message> {
-    container(space()).width(1).height(Fill).style(fill(LINE)).into()
 }
 
 #[cfg(test)]

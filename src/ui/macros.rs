@@ -251,7 +251,7 @@ pub fn center(app: &App) -> Element<'_, Message> {
     let room = editing && m.events.len() < MAX_EVENTS;
     let foot = row![
         space().width(Fill),
-        mark(false, CONTROL, round).press(room.then_some(Message::AdderOpen)),
+        mark(false, CONTROL, primary).press(room.then_some(Message::AdderOpen)),
         container(t(format!("{} of {MAX_EVENTS} key events", m.events.len()), 13).color(MUTED)).align_right(Fill),
     ]
     .height(FOOT)
@@ -261,7 +261,7 @@ pub fn center(app: &App) -> Element<'_, Message> {
     let ways = [("Manual", editing.then_some(Message::MacroEven(None))), ("Auto-Sync", editing.then(|| Message::MacroEven(Some(m.even.unwrap_or(10)))))];
     let mut delays = row![quiet("Key delay"), segments(ways, usize::from(m.even.is_some()), app.thumb(Thumb::Delay), 88.0)].spacing(12).height(CONTROL).align_y(Alignment::Center);
     if let Some(ms) = m.even {
-        delays = delays.push(appear("even", row![number(app, EVEN_FIELD, CONTROL, ms, Message::MacroEvenMs), quiet("ms")].spacing(8).align_y(Alignment::Center), DESK));
+        delays = delays.push(row![number(app, EVEN_FIELD, CONTROL, ms, Message::MacroEvenMs), quiet("ms")].spacing(8).align_y(Alignment::Center));
     }
     let page = container(
         column![

@@ -5,43 +5,50 @@ use iced::widget::{Text, button, canvas, column, container, row, scrollable, sli
 use iced::{Alignment, Border, Color, Element, Fill, Font, Length, Padding, Pixels, Theme};
 
 use super::Message;
-use super::color::mix;
+use super::color::{dim, mix};
 use super::motion::{self, Eased, Feel, Look, Wheel};
 
 const fn hex(rgb: u32) -> Color {
     Color::from_rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
-pub const DESK: Color = hex(0x1B1F24);
-pub const BAR: Color = hex(0x1F242A);
-pub const PANEL: Color = hex(0x232830);
+// The window is the keyboard's own case. Everything is taken from photos of the Jet Black ND75: matte black
+// metal, warm-white caps with dark letters, black caps with white ones.
+/// Inside every opening: under the page, in fields and lists.
+pub const DESK: Color = hex(0x141415);
+/// The case itself.
+pub const BAR: Color = hex(0x1F1F20);
+pub const PANEL: Color = hex(0x252526);
 /// One step above PANEL, for what lies over the page.
-pub const RAISED: Color = hex(0x2A303A);
-pub const LINE: Color = hex(0x343B45);
-/// The user's Jet Black ND75: black anodised case, warm-white alphas, black modifiers.
-pub const CASE: Color = hex(0x141518);
+pub const RAISED: Color = hex(0x2B2B2C);
+pub const LINE: Color = hex(0x39393A);
+/// The drawn keyboard: its case, the openings in it, its caps and what's printed on them.
+pub const CASE: Color = hex(0x1D1D1E);
+pub const WELL: Color = hex(0x0B0B0C);
 pub const CAP: Color = hex(0xE9E8E4);
-pub const MOD: Color = hex(0x2C2D31);
-pub const INK: Color = hex(0x1C1D20);
+pub const MOD: Color = hex(0x2D2D2F);
+pub const INK: Color = hex(0x1B1B1C);
 pub const MOD_INK: Color = hex(0xE6E6E3);
+/// A cap whose key isn't known yet.
+pub const BLANK: Color = hex(0x1C1C1D);
 /// The little screen right of Enter.
-pub const BEZEL: Color = hex(0x08090B);
-pub const TEXT: Color = hex(0xE7E9EC);
-pub const MUTED: Color = hex(0x9AA3AE);
-pub const SIGNAL: Color = hex(0x7FD1C7);
-pub const ON_SIGNAL: Color = hex(0x0F2A27);
+pub const BEZEL: Color = hex(0x08080A);
+pub const TEXT: Color = hex(0xECEBE7);
+pub const MUTED: Color = hex(0xA19F9A);
+/// The one colour of its own: the Blue Lotus switches under the caps.
+pub const SIGNAL: Color = hex(0x8DBDEB);
 pub const AMBER: Color = hex(0xE6B450);
 pub const GOOD: Color = hex(0x5FCB8C);
 pub const DANGER: Color = hex(0xE5735F);
 pub const ON_DANGER: Color = hex(0x2A0F0A);
-pub const SEG_ON: Color = hex(0x3A424D);
+pub const SEG_ON: Color = hex(0x434345);
 /// The chosen row in a list: see-through, so it stands out as much on any panel.
-pub const HERE: Color = Color { a: 0.14, ..SIGNAL };
+pub const HERE: Color = Color { a: 0.16, ..SIGNAL };
 /// The scrollbar, and the scrollbar under the pointer.
-pub const THUMB: Color = hex(0x4C5663);
-pub const THUMB_ON: Color = hex(0x76818F);
-/// A changed legend, on a light cap and on a grey one.
-pub const NEW_ON_CAP: Color = hex(0x0E5E56);
+pub const THUMB: Color = hex(0x58585A);
+pub const THUMB_ON: Color = hex(0x858587);
+/// A changed legend, on a light cap and on a dark one.
+pub const NEW_ON_CAP: Color = hex(0x175A9C);
 pub const NEW_ON_MOD: Color = SIGNAL;
 
 pub const FONTS: [&[u8]; 4] = [
@@ -218,7 +225,9 @@ fn lit(base: Color, look: &Look) -> Color {
 }
 
 const CLEAR: Color = Color::TRANSPARENT;
-const OFF: Color = Color { a: 0.45, ..MUTED };
+const OFF: Color = Color { a: 0.5, ..MUTED };
+/// Corner of every cap and field.
+const CORNER: f32 = 6.0;
 
 fn face(background: Color, text_color: Color, border: Color, radius: f32) -> button::Style {
     button::Style {
@@ -229,58 +238,62 @@ fn face(background: Color, text_color: Color, border: Color, radius: f32) -> but
     }
 }
 
-/// Left-rail page link. The chosen one lies on a mark that slides between them.
-pub fn tab(l: &Look) -> button::Style {
-    face(lit(CLEAR, l), blend(MUTED, TEXT, l.on.max(l.hover * 0.6)), CLEAR, 8.0)
+/// How far a cap stands over what it's in. That much of its front shows, and that far it goes down.
+pub const FOOT: f32 = 2.0;
+
+/// A keycap. A button that can't be used now is an empty place for one.
+fn cap(top: Color, ink: Color, l: &Look) -> button::Style {
+    let live = l.live;
+    let edge = blend(LINE, mix(top, CAP, 0.10), live);
+    button::Style {
+        shadow: iced::Shadow { color: Color { a: live, ..dim(top, 0.62) }, offset: iced::Vector::new(0.0, FOOT * (1.0 - l.press) * live), blur_radius: 0.0 },
+        ..face(blend(Color { a: 0.0, ..top }, lit(top, l), live), blend(OFF, ink, live), edge, CORNER)
+    }
 }
 
-/// See-through, over the sliding thumb.
-fn segment(l: &Look) -> button::Style {
-    face(CLEAR, blend(OFF, blend(MUTED, TEXT, l.on.max(l.hover * 0.6)), l.live), CLEAR, 5.0)
+/// One of a few places to choose from: see-through, over the cap that slides between them.
+pub fn segment(l: &Look) -> button::Style {
+    face(CLEAR, blend(OFF, blend(blend(MUTED, TEXT, l.hover), INK, l.on), l.live), CLEAR, CORNER)
 }
 
-/// Outlined button.
+/// The cap that lies under what's chosen, and slides there.
+pub fn chosen(_: &Theme) -> container::Style {
+    container::Style { shadow: iced::Shadow { color: dim(CAP, 0.62), offset: iced::Vector::new(0.0, FOOT), blur_radius: 0.0 }, ..pill(CAP, CORNER) }
+}
+
+/// An ordinary button: a black cap.
 pub fn plain(l: &Look) -> button::Style {
-    face(lit(CLEAR, l), blend(OFF, TEXT, l.live), blend(LINE, THUMB, l.hover), 8.0)
+    cap(MOD, TEXT, l)
 }
 
+/// The one thing to do: a white cap.
 pub fn primary(l: &Look) -> button::Style {
-    face(blend(LINE, lit(SIGNAL, l), l.live), blend(MUTED, ON_SIGNAL, l.live), CLEAR, 8.0)
+    cap(CAP, INK, l)
 }
 
 pub fn danger(l: &Look) -> button::Style {
-    face(blend(Color { a: 0.25, ..DANGER }, lit(DANGER, l), l.live), blend(MUTED, ON_DANGER, l.live), CLEAR, 8.0)
+    cap(DANGER, ON_DANGER, l)
 }
 
 /// Record, turning into Stop while it runs.
 pub fn recording(l: &Look) -> button::Style {
-    face(lit(blend(SIGNAL, DANGER, l.on), l), blend(ON_SIGNAL, ON_DANGER, l.on), CLEAR, 8.0)
+    cap(mix(CAP, DANGER, l.on), mix(INK, ON_DANGER, l.on), l)
 }
 
-/// Category chip in the key picker.
+/// One cap of many, of which one is chosen: categories, light effects.
 pub fn chip(l: &Look) -> button::Style {
-    face(lit(blend(CLEAR, SIGNAL, l.on), l), blend(blend(MUTED, TEXT, l.hover * 0.6), ON_SIGNAL, l.on), blend(blend(LINE, THUMB, l.hover), SIGNAL, l.on), 14.0)
+    cap(mix(MOD, CAP, l.on), mix(mix(MUTED, TEXT, l.hover), INK, l.on), l)
 }
 
 /// A row in a list.
 pub fn list_row(l: &Look) -> button::Style {
-    face(lit(blend(CLEAR, HERE, l.on), l), TEXT, CLEAR, 6.0)
+    face(lit(blend(CLEAR, HERE, l.on), l), TEXT, CLEAR, 4.0)
 }
 
 /// The × that removes a row: quiet until the pointer is on it, then the delete colour.
 pub fn remove(l: &Look) -> button::Style {
     let on = l.hover * l.live;
-    face(blend(CLEAR, lit(DANGER, &Look { hover: 0.0, ..*l }), on), blend(blend(LINE, MUTED, l.live), ON_DANGER, on), CLEAR, 6.0)
-}
-
-/// The round + that opens the key picker.
-pub fn round(l: &Look) -> button::Style {
-    face(blend(LINE, lit(SIGNAL, l), l.live), blend(MUTED, ON_SIGNAL, l.live), CLEAR, CONTROL / 2.0)
-}
-
-/// An effect in the Lighting page's grid.
-pub fn effect_button(l: &Look) -> button::Style {
-    face(lit(blend(PANEL, SIGNAL, l.on), l), blend(blend(MUTED, TEXT, l.hover * 0.6), ON_SIGNAL, l.on), CLEAR, 6.0)
+    face(blend(CLEAR, lit(DANGER, &Look { hover: 0.0, ..*l }), on), blend(blend(LINE, MUTED, l.live), ON_DANGER, on), CLEAR, CORNER)
 }
 
 /// The small arrow at the end of a list that opens. It flips over as the list does.
@@ -309,7 +322,7 @@ pub fn picker<'a>(chosen: Option<&'a str>, hint: &'a str, open: bool) -> Act<'a>
     let feel = Feel::default();
     let name = container(t(chosen.unwrap_or(hint), 14).wrapping(text::Wrapping::None)).width(Fill).clip(true);
     let words = if chosen.is_some() { TEXT } else { MUTED };
-    let paint = move |l: &Look| face(DESK, blend(OFF, words, l.live), blend(blend(LINE, THUMB, l.hover), SIGNAL, l.on), 8.0);
+    let paint = move |l: &Look| face(DESK, blend(OFF, words, l.live), blend(blend(LINE, THUMB, l.hover), SIGNAL, l.on), CORNER);
     act(row![name, level(canvas(Chevron(feel.clone())).width(10).height(6))].spacing(8).align_y(Alignment::Center), paint).feel(feel).on(open).row()
 }
 
@@ -342,7 +355,7 @@ pub fn mark<'a>(cross: bool, size: f32, paint: fn(&Look) -> button::Style) -> Ac
     act(canvas(Mark { cross, feel: feel.clone(), paint }).width(side).height(side), paint).feel(feel).side(0.0).wide(size).tall(size)
 }
 
-/// A button that eases between its looks and gives a little when clicked.
+/// A button that eases between its looks and goes down when clicked.
 pub struct Act<'a> {
     content: Element<'a, Message>,
     paint: Box<dyn Fn(&Look) -> button::Style + 'a>,
@@ -351,11 +364,11 @@ pub struct Act<'a> {
     side: f32,
     press: Option<Message>,
     on: bool,
-    squeeze: bool,
+    sinks: bool,
 }
 
 pub fn act<'a>(content: impl Into<Element<'a, Message>>, paint: impl Fn(&Look) -> button::Style + 'a) -> Act<'a> {
-    Act { content: content.into(), paint: Box::new(paint), feel: None, size: (Length::Shrink, CONTROL), side: 12.0, press: None, on: false, squeeze: true }
+    Act { content: content.into(), paint: Box::new(paint), feel: None, size: (Length::Shrink, CONTROL), side: 12.0, press: None, on: false, sinks: true }
 }
 
 /// A button with a word or two on it.
@@ -391,9 +404,9 @@ impl<'a> Act<'a> {
         Act { press: press.into(), ..self }
     }
 
-    /// A row rather than a button: it lights up but doesn't shrink.
+    /// A row rather than a button: it lights up but doesn't go down.
     pub fn row(self) -> Self {
-        Act { squeeze: false, ..self }
+        Act { sinks: false, ..self }
     }
 
     /// For content that follows the button's states itself.
@@ -415,7 +428,7 @@ impl<'a> Act<'a> {
             None => motion::ease(make),
         };
         let e = e.live(live).on(on);
-        if self.squeeze { e.squeeze() } else { e }
+        if self.sinks { e.sinks() } else { e }
     }
 }
 
@@ -427,18 +440,24 @@ impl<'a> From<Act<'a>> for Element<'a, Message> {
 
 /// One choice out of a few. `at` is where the thumb is, in segments: it slides when the choice changes.
 pub fn segments<'a>(choices: impl IntoIterator<Item = (&'a str, Option<Message>)>, on: usize, at: f32, width: f32) -> Element<'a, Message> {
-    const TALL: f32 = CONTROL - 6.0;
+    const TALL: f32 = CONTROL - 6.0 - FOOT;
     let buttons: Vec<Element<Message>> =
         choices.into_iter().enumerate().map(|(i, (name, msg))| small(name, segment).wide(width).tall(TALL).side(0.0).row().on(i == on).press(msg).into()).collect();
-    let thumb = container(space()).width(width).height(TALL).style(|_| pill(SEG_ON, 5.0));
+    let thumb = container(space()).width(width).height(TALL).style(chosen);
     let track = container(thumb).width(width * buttons.len() as f32).padding(Padding { left: (at * width).round(), ..Padding::ZERO });
-    container(stack![track, row(buttons)]).padding(3).style(card).into()
+    container(stack![track, row(buttons)]).padding(Padding { bottom: 3.0 + FOOT, ..Padding::new(3.0) }).style(well).into()
 }
 
 /// An on-off switch with its name. `at` is where the knob is, 0 to 1.
 pub fn switch<'a>(name: &'a str, at: f32, press: Message) -> Element<'a, Message> {
-    let knob = container(space()).width(16).height(16).style(move |_| pill(mix(MUTED, ON_SIGNAL, at), 8.0));
-    let track = container(knob).width(36).height(20).padding(Padding { left: 2.0 + (16.0 * at).round(), ..Padding::new(2.0) }).style(move |_| pill(mix(LINE, SIGNAL, at), 10.0));
+    let knob = container(space()).width(16).height(14).style(move |_| container::Style {
+        shadow: iced::Shadow { color: dim(mix(SEG_ON, CAP, at), 0.62), offset: iced::Vector::new(0.0, FOOT), blur_radius: 0.0 },
+        ..pill(mix(SEG_ON, CAP, at), 4.0)
+    });
+    let track = container(knob).width(36).height(20).padding(Padding { left: 2.0 + (16.0 * at).round(), ..Padding::new(2.0) }).style(move |_| container::Style {
+        border: Border { color: LINE, width: 1.0 - at, radius: CORNER.into() },
+        ..pill(mix(DESK, SIGNAL, at), CORNER)
+    });
     act(row![level(track), t(name, 14)].spacing(8).align_y(Alignment::Center), |_| face(CLEAR, TEXT, CLEAR, 0.0)).side(0.0).tall(24.0).row().press(press).into()
 }
 
@@ -462,15 +481,15 @@ pub fn option<'a>(name: &'a str, on: bool, press: Message) -> Element<'a, Messag
         .into()
 }
 
-/// A slider whose knob swells a little under the pointer.
+/// A slider with a cap for a knob.
 pub fn slide<'a>(range: std::ops::RangeInclusive<f32>, value: f32, step: f32, on: impl Fn(f32) -> Message + 'a) -> Element<'a, Message> {
     let bar = slider(range, value, on).step(step).height(20);
     motion::ease(|feel| {
         bar.style(move |_, _| {
             let l = feel.get();
             slider::Style {
-                rail: slider::Rail { backgrounds: (SIGNAL.into(), LINE.into()), width: 4.0, border: Border { radius: 2.0.into(), ..Default::default() } },
-                handle: slider::Handle { shape: slider::HandleShape::Circle { radius: 7.0 + l.hover + l.press }, background: lit(SIGNAL, &l).into(), border_width: 0.0, border_color: CLEAR },
+                rail: slider::Rail { backgrounds: (SIGNAL.into(), DESK.into()), width: 4.0, border: Border { radius: 2.0.into(), ..Default::default() } },
+                handle: slider::Handle { shape: slider::HandleShape::Rectangle { width: 12, border_radius: 4.0.into() }, background: mix(dim(CAP, 0.9), Color::WHITE, l.hover.max(l.press)).into(), border_width: 1.0, border_color: dim(CAP, 0.55) },
             }
         })
         .into()
@@ -485,7 +504,7 @@ pub fn field<'a>(input: text_input::TextInput<'a, Message>, size: u16) -> Elemen
         input
             .style(move |_, _| {
                 let l = feel.get();
-                text_input::Style { border: Border { color: mix(mix(LINE, THUMB, l.hover), SIGNAL, l.focus), width: 1.0, radius: 8.0.into() }, ..typed(DESK, TEXT) }
+                text_input::Style { border: Border { color: mix(mix(LINE, THUMB, l.hover), SIGNAL, l.focus), width: 1.0, radius: CORNER.into() }, ..typed(DESK, TEXT) }
             })
             .into()
     })
@@ -522,10 +541,12 @@ mod tests {
 
     #[test]
     fn looks_at_rest_are_the_exact_colours() {
-        assert_eq!(background(primary(&LIVE)), SIGNAL);
-        assert_eq!(background(primary(&Look::default())), LINE);
-        assert_eq!(background(effect_button(&Look { on: 1.0, ..LIVE })), SIGNAL);
-        assert_eq!(background(list_row(&Look { on: 1.0, ..LIVE })), HERE);
+        assert_eq!(background(primary(&LIVE)), CAP);
+        assert_eq!(background(primary(&Look::default())).a, 0.0);
+        assert_eq!(background(chip(&Look { on: 1.0, ..LIVE })), CAP);
+        assert_eq!(background(chip(&LIVE)), MOD);
+        // Blended with the see-through ground, so the last bit may differ.
+        assert_eq!(background(list_row(&Look { on: 1.0, ..LIVE })).into_rgba8(), HERE.into_rgba8());
         assert_eq!(background(list_row(&LIVE)).a, 0.0);
         assert_eq!(plain(&LIVE).text_color, TEXT);
     }

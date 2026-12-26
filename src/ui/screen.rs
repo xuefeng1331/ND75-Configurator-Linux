@@ -263,7 +263,7 @@ pub fn center(app: &App) -> Element<'_, Message> {
     ]
     .height(CONTROLS)
     .max_width(520);
-    page.push(appear("sliders", controls, DESK)).into()
+    page.push(controls).into()
 }
 
 /// A named slider with its value in a column of its own.

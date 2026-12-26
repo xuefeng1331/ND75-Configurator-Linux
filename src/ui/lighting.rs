@@ -79,7 +79,7 @@ pub fn panel(app: &App) -> Element<'_, Message> {
     };
 
     // Two columns of effect names, in the website's order.
-    let pick = |i: usize| act(t(EFFECTS[i].name, 13).font(MEDIUM), effect_button).wide(Fill).tall(28.0).side(8.0).on(i == l.effect as usize).press(Message::SetLighting(app.state.lighting[i]));
+    let pick = |i: usize| act(t(EFFECTS[i].name, 13).font(MEDIUM), chip).wide(Fill).tall(28.0).side(8.0).on(i == l.effect as usize).press(Message::SetLighting(app.state.lighting[i]));
     let effects = column((0..EFFECTS.len()).step_by(2).map(|i| row![pick(i), pick(i + 1)].spacing(4).into())).spacing(4);
 
     // Controls the last effect didn't have fade in.
