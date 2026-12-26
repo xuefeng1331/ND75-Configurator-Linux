@@ -1,0 +1,81 @@
+# Builds the app, installs it on a clean Ubuntu and Fedora, and opens it there.
+# A tag like v0.1.0 also publishes it as a release.
+name: release
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # glibc 2.28: it then runs on Linux from 2018 on, not only on the newest.
+    container: quay.io/pypa/manylinux_2_28_x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - run: dnf -qy install systemd-devel # libudev
+      - run: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+      - run: ~/.cargo/bin/cargo build --release --locked
+      - name: Pack
+        run: |
+          mkdir nd75-linux
+          cp -r target/release/nd75 install.sh assets/70-nd75.rules assets/nd75.desktop assets/icons/hicolor LICENSE assets/fonts/OFL.txt nd75-linux/
+          strip nd75-linux/nd75
+          tar -czf nd75-linux-x86_64.tar.gz nd75-linux
+      - uses: actions/upload-artifact@v4
+        with: {name: app, path: nd75-linux-x86_64.tar.gz}
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -qq && sudo apt-get install -qqy libudev-dev >/dev/null
+      - run: rustup update --no-self-update stable && cargo test --locked
+  try:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - {name: ubuntu, image: 'ubuntu:22.04', get: 'apt-get update -qq && apt-get install -qqy xvfb x11-apps imagemagick mesa-vulkan-drivers libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxi6 libx11-xcb1 >/dev/null'}
+          - {name: fedora, image: 'fedora:latest', get: 'dnf -qy install tar xorg-x11-server-Xvfb xwd ImageMagick mesa-vulkan-drivers mesa-dri-drivers libxkbcommon-x11 libXcursor libXi libX11-xcb >/dev/null'}
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: app}
+      - name: Install it as anyone would, and open it
+        run: |
+          ${{ matrix.get }}
+          tar -xzf nd75-linux-x86_64.tar.gz
+          mkdir -p /etc/udev/rules.d
+          nd75-linux/install.sh
+          test -s /etc/udev/rules.d/70-nd75.rules
+          test -s ~/.local/share/icons/hicolor/scalable/apps/nd75.svg
+          grep -q "Exec=\"$HOME/.local/bin/nd75\"" ~/.local/share/applications/nd75.desktop
+          Xvfb :9 -screen 0 1240x760x24 & sleep 3
+          export DISPLAY=:9 XDG_RUNTIME_DIR=$(mktemp -d)
+          ~/.local/bin/nd75 & app=$! # there's no keyboard here, so it says to plug one in
+          sleep 25
+          kill -0 $app
+          xwd -root -silent | convert xwd:- ${{ matrix.name }}.png
+          test "$(convert ${{ matrix.name }}.png -format %k info:)" -gt 1000
+          kill $app
+          nd75-linux/install.sh --remove
+          test ! -e ~/.local/bin/nd75
+          test -z "$(find ~/.local/share/icons -name 'nd75*')"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "${{ matrix.name }}", path: "${{ matrix.name }}.png"}
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build, test, try]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: app}
+      - run: |
+          awk -v v="${GITHUB_REF_NAME#v}" '/^## /{on=index($0,"## " v)==1; next} on' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" nd75-linux-x86_64.tar.gz --title "ND75 Configurator $GITHUB_REF_NAME" --notes-file notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}
